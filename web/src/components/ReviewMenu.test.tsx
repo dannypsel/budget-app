@@ -212,3 +212,58 @@ it('reads local alerts from the bell independently of backend reminders', async 
     '/settings?section=notifications',
   )
 })
+
+it('keeps both starter cards when adding a custom watchlist, reloading and tracking all', async () => {
+  const user = userEvent.setup()
+  const food = rows.map((t,i) => ({
+    ...t, categories: { ...t.categories!, name: i ? 'Dining & Drinks' : 'Groceries' },
+  }))
+  const view = render(<Watchlists rows={food} today={today} />)
+  await user.click(screen.getByRole('button', { name: 'New Watchlist' }))
+  await user.type(screen.getByLabelText('Name'), 'Coffee')
+  await user.selectOptions(screen.getByLabelText('Watch by'), 'Keyword')
+  await user.type(screen.getByLabelText('Watch term'), 'espresso')
+  await user.click(screen.getByRole('button', { name: 'Add watchlist' }))
+  for (const name of ['Coffee','Dining & Drinks','Groceries'])
+    expect(screen.getByRole('heading', { name })).toBeInTheDocument()
+  view.unmount()
+  render(<Watchlists rows={[]} today={today} />)
+  await user.click(screen.getByText('Track all suggestions'))
+  expect(prefs().watchRules).toMatchObject([
+    {name:'Coffee', by:'Keyword', values:['espresso']},
+    {name:'Groceries', by:'Category', values:['c']},
+    {name:'Dining & Drinks', by:'Category', values:['d']},
+  ])
+})
+
+it('restores hidden suggestions alongside legacy watches without duplicates or resurrecting deletions', async () => {
+  const user = userEvent.setup()
+  testDocuments.setItem(key, JSON.stringify({ watches: ['dining', 'Books'] }))
+  render(<Watchlists rows={rows} today={today} />)
+  expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(3)
+  await user.click(screen.getByText('+ Track'))
+  expect(prefs().watches).toEqual(['dining','Books','Produce'])
+  vi.spyOn(window,'confirm').mockReturnValue(true)
+  await user.click(screen.getByLabelText('Produce options'))
+  await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
+  expect(screen.queryByText('Produce')).not.toBeInTheDocument()
+  expect(prefs().watches).toEqual(['dining','Books'])
+})
+
+it('renames a suggestion without losing the other and remembers an explicit dismissal', async () => {
+  const user = userEvent.setup()
+  const view = render(<Watchlists rows={rows} today={today} />)
+  await user.click(screen.getByLabelText('Produce options'))
+  await user.click(screen.getByRole('menuitem', { name: 'Edit' }))
+  await user.clear(screen.getByLabelText('Name'))
+  await user.type(screen.getByLabelText('Name'), 'Fruit')
+  await user.click(screen.getByText('Save changes'))
+  expect(prefs().watches).toEqual(['Fruit'])
+  expect(prefs().watchRules[0]).toMatchObject({ name: 'Fruit', values: ['c'] })
+  await user.click(screen.getByLabelText('Dining options'))
+  await user.click(screen.getByRole('menuitem', { name: 'Dismiss suggestion' }))
+  view.unmount()
+  render(<Watchlists rows={rows} today={today} />)
+  expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(1)
+  expect(screen.getByRole('heading', { name: 'Fruit' })).toBeInTheDocument()
+})

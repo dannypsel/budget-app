@@ -45,6 +45,7 @@ export type Prefs = {
   accountTerms?: Record<string, { apr?: number; limit?: number; noLimit?: boolean }>
   scheduleDrafts?: Record<string, string>
   watchRules?: WatchRule[]
+  watchSuggestions?: WatchRule[]
   watchSort?: string
   statements?: StatementCheck[]
   browserRules?: string[]

@@ -143,24 +143,31 @@ export function Watchlists({ rows, today }: { rows: Transaction[]; today: string
   const [period, setPeriod] = useState<Record<string, string>>({})
   const data = expandSplits(rows.filter((t) => !p.reports.includes(t.account_id) && !p.transactionReports?.includes(t.id)))
   const rules = p.watchRules ?? []
-  const suggestions = p.watches.length ? [] : suggestedWatches(data, p.watches)
-  function config(name: string): WatchRule {
-    const stored = rules.find((x) => x.name === name)
-    if (stored) return stored
-    if (suggestions.includes(name)) {
-      const ids = new Set(
-        data
-          .filter((t) => t.categories?.name === name)
-          .map((t) => t.category_id ?? t.categories?.id)
-          .filter((v): v is string => !!v),
-      )
-      if (ids.size) return { name, by: 'Category', values: [...ids] }
-      return { name, by: 'Payee', values: [name] }
-    }
-    return { name, by: 'Keyword', values: [name] }
+  // Rank the original pair before filtering so tracking one never introduces a third.
+  // Keep untracked rules stable across changes to the transaction history.
+  const key = (name: string) => name.trim().toLowerCase()
+  const seen = new Set(p.watches.map(key))
+  const suggestions = (p.watchSuggestions ?? suggestedWatches(data, []).map(suggest)).filter((r) => {
+    if (seen.has(key(r.name))) return false
+    seen.add(key(r.name))
+    return true
+  })
+  function suggest(name: string): WatchRule {
+    const ids = new Set(
+      data
+        .filter((t) => t.categories?.name.trim() === name)
+        .map((t) => t.category_id ?? t.categories?.id)
+        .filter((v): v is string => !!v),
+    )
+    return ids.size
+      ? { name, by: 'Category', values: [...ids] }
+      : { name, by: 'Payee', values: [name] }
   }
-  const cards = [...p.watches, ...suggestions]
-    .map((w) => ({ w, r: watch(data, w, today, config(w)), rule: config(w) }))
+  function config(name: string): WatchRule {
+    return rules.find((r) => r.name === name) ?? { name, by: 'Keyword', values: [name] }
+  }
+  const cards = [...p.watches.map(config), ...suggestions]
+    .map((rule) => ({ w: rule.name, r: watch(data, rule.name, today, rule), rule }))
     .sort((a, b) =>
       sort === 'Alphabetical'
         ? a.w.localeCompare(b.w)
@@ -174,9 +181,12 @@ export function Watchlists({ rows, today }: { rows: Transaction[]; today: string
     )
   function submit(rule: WatchRule) {
     save({
-      watches: draft?.original
+      watches: draft?.original && p.watches.includes(draft.original)
         ? p.watches.map((w) => (w === draft.original ? rule.name : w))
         : [...p.watches, rule.name],
+      watchSuggestions: suggestions.filter(
+        (r) => r.name !== draft?.original && key(r.name) !== key(rule.name),
+      ),
       watchRules: [...rules.filter((r) => r.name !== draft?.original), rule],
     })
     setDraft(undefined)
@@ -188,6 +198,7 @@ export function Watchlists({ rows, today }: { rows: Transaction[]; today: string
       )
     )
       save({
+        watchSuggestions: suggestions,
         watches: p.watches.filter((v) => v !== w),
         watchRules: rules.filter((r) => r.name !== w),
       })
@@ -196,7 +207,7 @@ export function Watchlists({ rows, today }: { rows: Transaction[]; today: string
     <>
       <div className="flex flex-wrap items-center gap-3">
         <h2 className="mr-auto text-xl font-semibold">
-          {p.watches.length ? 'Active Watchlists' : 'Suggested Watchlists'}
+          {p.watches.length ? 'Active Watchlists' : suggestions.length ? 'Suggested Watchlists' : 'Watchlists'}
         </h2>
         <div>
           <select
@@ -218,7 +229,11 @@ export function Watchlists({ rows, today }: { rows: Transaction[]; today: string
       {suggestions.length > 1 && (
         <button
           className="text-primary"
-          onClick={() => save({ watches: suggestions, watchRules: suggestions.map(config) })}
+          onClick={() => save({
+            watches: [...p.watches, ...suggestions.map((r) => r.name)],
+            watchRules: [...rules, ...suggestions],
+            watchSuggestions: [],
+          })}
         >
           Track all suggestions
         </button>
@@ -233,7 +248,7 @@ export function Watchlists({ rows, today }: { rows: Transaction[]; today: string
                 <h3 className="truncate text-xl font-semibold" title={w}>
                   {w}
                 </h3>
-                {suggestions.includes(w) && (
+                {suggestions.includes(rule) && (
                   <button className="text-primary" onClick={() => submit(rule)}>
                     + Track
                   </button>
@@ -241,7 +256,7 @@ export function Watchlists({ rows, today }: { rows: Transaction[]; today: string
                 <ReviewMenu label={w + ' options'}>
                   <Action
                     onSelect={() =>
-                      setDraft({ initial: rule, original: p.watches.includes(w) ? w : undefined })
+                      setDraft({ initial: rule, original: w })
                     }
                   >
                     Edit
@@ -251,7 +266,12 @@ export function Watchlists({ rows, today }: { rows: Transaction[]; today: string
                       Delete
                     </Action>
                   ) : (
-                    <Action onSelect={() => submit(rule)}>Track watchlist</Action>
+                    <>
+                      <Action onSelect={() => submit(rule)}>Track watchlist</Action>
+                      <Action onSelect={() => save({ watchSuggestions: suggestions.filter((r) => r !== rule) })}>
+                        Dismiss suggestion
+                      </Action>
+                    </>
                   )}
                 </ReviewMenu>
               </div>
