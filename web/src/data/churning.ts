@@ -28,6 +28,28 @@ async function requireUserId(): Promise<string> {
   return userId
 }
 
+export async function saveCardSetup(input: {
+  target: UUID | null
+  expected_account: UUID | null
+  fields: ChurnCardInsert
+  manual: boolean
+  offer: (Pick<ChurnBonus, 'spend_required' | 'spend_start_date' | 'spend_by_date' | 'bonus_value'> & { id: UUID | null }) | null
+}) {
+  if (subPreview) {
+    if (input.manual || input.offer) throw new Error('Combined setup requires a transaction database.')
+    if (input.target) return updateChurnCard(input.target, input.fields)
+    return createChurnCard(input.fields)
+  }
+  const { error } = await supabase.rpc('save_card_setup', input)
+  if (error) throw error
+}
+
+export async function enableManualCard(card: UUID) {
+  if (subPreview) throw new Error('Manual tracking requires a transaction database.')
+  const { error } = await supabase.rpc('enable_manual_card', { card })
+  if (error) throw new Error(error.message)
+}
+
 // ── cards ───────────────────────────────────────────────────────────────────
 
 /** All of the caller's tracked cards, newest first. */
@@ -326,7 +348,7 @@ export async function cardActivity(account: string, start: string, end: string) 
 export async function fetchCardAccounts() {
   const userId = await requireUserId()
   const { data, error } = await supabase.from('accounts')
-    .select('id,name,official_name,mask,is_active,plaid_item_id,created_at,transactions(date)')
+    .select('id,name,official_name,mask,is_active,plaid_item_id,plaid_account_id,created_at,transactions(date)')
     .eq('user_id', userId)
     .eq('type', 'credit')
     .eq('transactions.pending', false)

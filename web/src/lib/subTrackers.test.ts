@@ -38,6 +38,15 @@ it('moves completed, missed and expired offers out of setup and active', () => {
   expect(current).toHaveLength(0)
   expect(setup.map((c) => c.id)).toEqual(['d'])
 })
+it('surfaces a reversed bonus window for repair and tracks the corrected unlinked offer', () => {
+  const card = { ...cards[0], account_id: null, opened_date: '2026-12-07' }
+  const invalid = subTrackers([card], [offer('a', '2026-03-07')], today)
+  expect(invalid.invalid).toHaveLength(1)
+  expect(invalid.current).toHaveLength(0)
+  const corrected = subTrackers([card], [offer('a', '2027-03-07')], today)
+  expect(corrected.current).toHaveLength(1)
+  expect(corrected.invalid).toHaveLength(0)
+})
 it('distinguishes identical masks, includes hidden feeds, excludes claimed feeds, and suggests new accounts before first posting', () => {
   const a = {
     id: 'a',

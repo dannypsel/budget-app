@@ -81,3 +81,21 @@ it('isolates source accounts and date ranges before import', async () => {
   expect(screen.getByText(/Other card/)).toBeVisible()
   expect(screen.getByRole('button', { name: 'Import 1 row' })).toBeDisabled()
 })
+
+it('keeps the manual card selected and separates purchases and credits', async () => {
+  render(<QueryClientProvider client={new QueryClient()}>
+    <CsvImportDialog open fixedAccountId="card" onOpenChange={() => {}} accounts={[
+      { id: 'card', name: 'Manual card', is_active: true } as Account,
+    ]} />
+  </QueryClientProvider>)
+  const text = async () => [
+    'Date,Description,Debit,Credit',
+    '12/12/2026,Grocer,25.50,',
+    '12/13/2026,Return,,-10',
+    '12/14/2026,Ambiguous,5,5',
+  ].join('\n')
+  fireEvent.change(screen.getByLabelText('CSV file'), { target: { files: [{ name: 'card.csv', text }] } })
+  expect(await screen.findByText(/Grocer.*25.50 spent/)).toBeVisible()
+  expect(screen.getByText(/Return.*10.00 credit/)).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Import 2 rows' })).toBeEnabled()
+})

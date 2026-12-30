@@ -5,10 +5,14 @@ import type { fetchCardAccounts } from '@/data/churning'
 export type Feed = Awaited<ReturnType<typeof fetchCardAccounts>>[number]
 
 export function subTrackers(cards: ChurnCard[], bonuses: ChurnBonus[], today: string) {
+  const invalid = cards.flatMap(c => bonuses.filter(b =>
+    b.card_id === c.id && b.status === 'in_progress' &&
+    b.spend_by_date < (b.spend_start_date || c.opened_date || '')
+  ).map(b => ({ c, b })))
   const current = cards
     .flatMap((c) =>
       bonuses
-        .filter((b) => b.card_id === c.id && b.status === 'in_progress' && b.spend_by_date >= today)
+        .filter((b) => b.card_id === c.id && b.status === 'in_progress' && b.spend_by_date >= today && !invalid.some(row => row.b.id === b.id))
         .map((b) => ({ c, b })),
     )
     .sort((a, b) => a.b.spend_by_date.localeCompare(b.b.spend_by_date))
@@ -18,7 +22,7 @@ export function subTrackers(cards: ChurnCard[], bonuses: ChurnBonus[], today: st
       !bonuses.some((b) => b.card_id === c.id) &&
       (!c.opened_date || c.opened_date >= since(today)),
   )
-  return { current, setup }
+  return { current, setup, invalid }
 }
 
 function since(today: string) {

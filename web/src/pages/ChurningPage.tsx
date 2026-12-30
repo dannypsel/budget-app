@@ -31,13 +31,14 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
 import {
   useCardAccounts,
   useAllChurnBonuses,
   useChurnCards,
-  useCreateChurnCard,
-  useUpdateChurnCard,
+  useSaveCardSetup,
+  useChurnBonuses,
 } from '@/data/hooks'
 import { useEffect, useState, type ReactNode } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
@@ -243,7 +244,7 @@ export default function ChurningPage() {
     }
   }
   const [simulation, setSimulation] = useState<string | null>(null)
-  const { current: running, setup } = subTrackers(filtered, bonuses, today)
+  const { current: running, setup, invalid } = subTrackers(filtered, bonuses, today)
   const current = [
     ...running,
     ...filtered.flatMap((c) =>
@@ -557,7 +558,7 @@ export default function ChurningPage() {
     const badge = b?.bonus_value?.replace(/^([\d,]+) Amex .*/, '$1 pts')
     function details() {
       if (!c.account_id) {
-        setEdit(c)
+        navigate(path(c))
         return
       }
       if (q.isError) {
@@ -659,7 +660,7 @@ export default function ChurningPage() {
               ) : (
                 <b className="text-primary">
                   {!c.account_id
-                    ? 'Link account →'
+                    ? 'Set up tracking →'
                     : q.isError
                       ? 'Retry activity'
                       : q.isLoading
@@ -824,7 +825,16 @@ export default function ChurningPage() {
           )}
         </div>
       )}
-      {!featured.length && (
+      {invalid.map(({ c, b }) => (
+        <div className="ch-panel flex flex-wrap items-center justify-between gap-3" key={b.id}>
+          <div>
+            <h2>{identity(c)}</h2>
+            <p className="text-sm">The bonus deadline ({b.spend_by_date}) is before the start date ({b.spend_start_date || c.opened_date}).</p>
+          </div>
+          <Link className="text-primary font-semibold" to={path(c) + '?bonus=' + b.id}>Review dates →</Link>
+        </div>
+      ))}
+      {!featured.length && !invalid.length && (
         <p className="ch-panel">
           No active bonuses. Set up a detected card or add a card to get started.
         </p>
@@ -953,9 +963,6 @@ export default function ChurningPage() {
                         identified credits show year-to-date postings without an assumed limit or
                         schedule.
                       </p>
-                      <Link className="block text-primary" to="/rewards">
-                        All cards and credits →
-                      </Link>
                     </div>
                   ),
                 })
@@ -1180,9 +1187,6 @@ export default function ChurningPage() {
           )}
           <small className="ch-row">
             <span>Select a row for the statement evidence.</span>
-            <Link className="text-primary" to="/rewards">
-              All cards and credits →
-            </Link>
           </small>
           {detached.length > 0 && (
             <details className="border-t pt-2">
@@ -1463,14 +1467,15 @@ function Points({ owners, household }: { owners: string[]; household: boolean })
       )}
       <small className="ch-row">
         Manual balances
-        <Link className="text-primary" to="/rewards">
-          Manage rewards →
-        </Link>
       </small>
       {dialog && <PointDialog {...dialog} onClose={() => setDialog(null)} />}
     </section>
   )
 }
+function trackingPanel(active: boolean) {
+  return 'rounded-xl border p-3 ' + (active ? 'border-primary/50 bg-primary/5' : 'border-border bg-card')
+}
+
 /** Create / edit a card. Used by both the list and the detail page. */
 export function CardDialog({
   open,
@@ -1499,18 +1504,34 @@ export function CardDialog({
   const [accountId, setAccountId] = useState<string>(card?.account_id ?? prefill?.account_id ?? '')
   const [notes, setNotes] = useState(card?.notes ?? '')
   const matchingMasks = accounts.filter((a) => a.mask && a.mask === last4.trim())
-  const createCard = useCreateChurnCard()
-  const updateCard = useUpdateChurnCard()
-  const pending = createCard.isPending || updateCard.isPending
-
+  const saveSetup = useSaveCardSetup()
+  const bonuses = useChurnBonuses(card?.id ?? null)
+  const active = (bonuses.data || []).filter(b => b.status === 'in_progress')
+  const existing = active.length === 1 ? active[0] : undefined
+  const [addBonus, setAddBonus] = useState(false)
+  const [draft, setDraft] = useState<{ amount?: string; value?: string; start?: string; end?: string }>({})
+  const track = !!existing || addBonus
+  const amount = draft.amount ?? String(existing?.spend_required ?? '')
+  const reward = draft.value ?? existing?.bonus_value ?? ''
+  const start = draft.start ?? existing?.spend_start_date ?? openedDate
+  const end = draft.end ?? existing?.spend_by_date ?? ''
+  const invalid = track && (!start || !end || end < start || !/^\d+(\.\d{1,2})?$/.test(amount) || Number(amount) <= 0)
+  const pending = saveSetup.isPending
+  const [createManual, setCreateManual] = useState(false)
   const selected = accounts.find((a) => a.id === accountId)
+  const linkedManual = !!selected?.plaid_account_id?.startsWith('manual:card:')
+  const manual = createManual || linkedManual
+  const original = accounts.find(a => a.id === card?.account_id)
+  const manualBlocked = !!(card?.account_id && !original?.plaid_account_id?.startsWith('manual:card:')) ||
+    (!!accountId && !linkedManual)
+  const loadingBonus = !!card && (bonuses.isLoading || bonuses.isError)
   const conflict = selected && cardLinkConflict(selected, openedDate, last4.trim(), last5.trim())
   const claimed = new Map(
     cards.filter((c) => c.id !== card?.id && c.account_id).map((c) => [c.account_id, c.card_name]),
   )
 
   async function save() {
-    if (conflict || (accountId && claimed.has(accountId))) return
+    if (pending || invalid || loadingBonus || conflict || (accountId && claimed.has(accountId))) return
     if (!name.trim()) {
       toast.error('Give the card a name.')
       return
@@ -1535,13 +1556,20 @@ export function CardDialog({
     }
     // Create or update the card; the detail page reuses this dialog for edits.
     try {
-      if (card) {
-        await updateCard.mutateAsync({ id: card.id, patch: input })
-        toast.success(`${input.card_name} updated`)
-      } else {
-        await createCard.mutateAsync(input)
-        toast.success(`${input.card_name} added`)
-      }
+      await saveSetup.mutateAsync({
+        target: card?.id ?? null,
+        expected_account: card?.account_id ?? null,
+        fields: input,
+        manual: createManual,
+        offer: track && (!existing || Object.keys(draft).length > 0) ? {
+          id: existing?.id ?? null,
+          spend_required: Number(amount),
+          spend_start_date: draft.start ?? existing?.spend_start_date ?? null,
+          spend_by_date: end,
+          bonus_value: reward.trim() || null,
+        } : null,
+      })
+      toast.success(input.card_name + (card ? ' updated' : ' added'))
       onOpenChange(false)
     } catch (error) {
       const e = error as { code?: string; message?: string }
@@ -1554,15 +1582,15 @@ export function CardDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={v => { if (!pending) onOpenChange(v) }}>
       <DialogContent
         aria-describedby={undefined}
-        className="max-h-[90dvh] overflow-y-auto sm:max-w-md"
+        className="max-h-[94dvh] sm:max-w-xl"
       >
         <DialogHeader>
           <DialogTitle>{card ? 'Edit card' : 'Add card'}</DialogTitle>
         </DialogHeader>
-        <div className="grid grid-cols-2 gap-4 py-2">
+        <div className="grid min-h-0 grid-cols-2 gap-4 overflow-y-auto overscroll-contain px-1 py-2">
           <div className="col-span-2 space-y-1.5">
             <Label htmlFor="card-name">Card name *</Label>
             <Input
@@ -1629,21 +1657,21 @@ export function CardDialog({
             />
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="card-account">Linked account (for spend tracking)</Label>
+            <Label htmlFor="card-account">Linked account</Label>
             <select
-              id="card-account"
+              id="card-account" disabled={manual}
               value={accountId}
               onChange={(e) => setAccountId(e.target.value)}
               className="h-10 w-full rounded-md border border-border bg-card px-3 text-sm text-foreground focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary"
             >
-              <option value="">Not linked</option>
+              <option value="">{createManual ? 'Create manual account' : 'Not linked'}</option>
               {accountId && !selected && (
                 <option value={accountId}>
                   {isLoading ? 'Loading linked account…' : 'Linked account unavailable'}
                 </option>
               )}
               {accounts
-                .filter((a) => a.plaid_item_id || a.id === accountId)
+                .filter((a) => a.plaid_item_id || a.plaid_account_id?.startsWith('manual:card:') || a.id === accountId)
                 .map((a) => (
                   <option key={a.id} value={a.id} disabled={claimed.has(a.id)}>
                     {cardAccountLabel(a)}
@@ -1664,6 +1692,59 @@ export function CardDialog({
                 before linking.
               </p>
             )}
+          </div>
+          <div className="col-span-2 space-y-3">
+            <div className={trackingPanel(manual)}>
+              <label className="flex items-start gap-3">
+                <Checkbox className="mt-0.5" checked={manual} disabled={manualBlocked || subPreview}
+                  onCheckedChange={checked => {
+                    if (!checked) {
+                      setCreateManual(false)
+                      setAccountId('')
+                    } else if (original) setAccountId(original.id)
+                    else setCreateManual(true)
+                  }} />
+                <span>
+                  <span className="block text-sm font-semibold">Enable manual transaction tracking</span>
+                  <span className="block mt-1 text-xs text-muted-foreground">
+                    {manualBlocked ? 'Unlink the bank account and save first to switch to manual tracking.'
+                      : original && !manual ? 'Saving will unlink this account. Its transactions will be kept.'
+                      : 'Add purchases or import CSVs without Plaid. Qualifying spend updates your signup bonus.'}
+                  </span>
+                </span>
+              </label>
+            </div>
+            <div className={trackingPanel(track)}>
+              {loadingBonus ? <p role="status">{bonuses.isError ? 'Could not load bonuses. Reopen the card to retry.' : 'Loading bonuses…'}</p>
+                : existing ? <p className="text-sm font-semibold">Edit tracker · {existing.description}</p>
+                : <label className="flex items-start gap-3">
+                    <Checkbox className="mt-0.5" checked={addBonus} disabled={subPreview}
+                      onCheckedChange={v => setAddBonus(v === true)} />
+                    <span>
+                      <span className="block text-sm font-semibold">{active.length ? 'Add another signup bonus tracker' : 'Add signup bonus tracker'}</span>
+                      <span className="block mt-1 text-xs text-muted-foreground">Track qualifying spend, the deadline and the reward.</span>
+                    </span>
+                  </label>}
+              {track && <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="space-y-1 text-sm">Spend required ($) *
+                  <Input inputMode="decimal" placeholder="4000" value={amount}
+                    onChange={e => setDraft({ ...draft, amount: e.target.value })} />
+                </label>
+                <label className="space-y-1 text-sm">Bonus value
+                  <Input placeholder="e.g. 60,000 points" value={reward}
+                    onChange={e => setDraft({ ...draft, value: e.target.value })} />
+                </label>
+                <label className="space-y-1 text-sm">Spend start *
+                  <Input type="date" value={start} onChange={e => setDraft({ ...draft, start: e.target.value })} />
+                </label>
+                <label className="space-y-1 text-sm">Spend by *
+                  <Input type="date" min={start || undefined} value={end} onChange={e => setDraft({ ...draft, end: e.target.value })} />
+                </label>
+                {end && end < start && <p className="col-span-full text-sm text-destructive" role="alert">Deadline must be on or after {start}. Check the year.</p>}
+                {end && end >= start && end < toISODate(new Date()) && <p className="col-span-full text-xs">This deadline has passed. The offer will appear under Past cards.</p>}
+                {!manual && !accountId && <p className="col-span-full text-xs">Enable manual tracking or link an account to calculate spend.</p>}
+              </div>}
+            </div>
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="card-fee">Annual fee ($)</Label>
@@ -1707,7 +1788,7 @@ export function CardDialog({
           <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={pending}>
             Cancel
           </Button>
-          <Button onClick={save} disabled={pending || !!conflict || claimed.has(accountId)}>
+          <Button onClick={save} disabled={pending || invalid || loadingBonus || !!conflict || claimed.has(accountId)}>
             {pending ? 'Saving…' : card ? 'Save' : 'Add card'}
           </Button>
         </DialogFooter>

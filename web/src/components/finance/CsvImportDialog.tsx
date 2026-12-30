@@ -25,7 +25,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { parseCsv, type ParsedCsv } from '@/lib/csv'
-import { importTransactions, type ImportRow } from '@/data/transactions'
+import { manualOverlaps, importTransactions, type ImportRow } from '@/data/transactions'
 import { detectCreditsAfterImport } from '@/data/churning'
 import { autoCategorize } from '@/data/aiCategorize'
 import type { Account, UUID } from '@/types/domain'
@@ -33,12 +33,13 @@ import type { Account, UUID } from '@/types/domain'
 export type CsvImportDialogProps = {
   open: boolean
   accounts: Account[]
+  fixedAccountId?: string
   onOpenChange: (open: boolean) => void
 }
 
-export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImportDialogProps) {
+export default function CsvImportDialog({ open, accounts, fixedAccountId, onOpenChange }: CsvImportDialogProps) {
   const qc = useQueryClient()
-  const [accountId, setAccountId] = useState<string>('')
+  const [accountId, setAccountId] = useState<string>(fixedAccountId || '')
   const [parsed, setParsed] = useState<ParsedCsv | null>(null)
   const [fileName, setFileName] = useState('')
   const [dateCol, setDateCol] = useState('')
@@ -54,31 +55,40 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
   const { index, labels } = useMemo(() => csvSources(parsed), [parsed])
   const activeAccounts = useMemo(() => accounts.filter((a) => a.is_active), [accounts])
 
+  const debit = parsed?.headers.findIndex(h => /^debit$/i.test(h.trim())) ?? -1
+  const credit = parsed?.headers.findIndex(h => /^credit$/i.test(h.trim())) ?? -1
+  const paired = debit >= 0 && credit >= 0
   const mappedRows = useMemo<(ImportRow & { skipped: boolean })[]>(() => {
-    if (!parsed || !dateCol || !amountCol || !merchantCol) return []
+    if (!parsed || !dateCol || (!paired && !amountCol) || !merchantCol) return []
     const di = parsed.headers.indexOf(dateCol)
     const ai = parsed.headers.indexOf(amountCol)
     const mi = parsed.headers.indexOf(merchantCol)
-    if (di < 0 || ai < 0 || mi < 0) return []
+    if (di < 0 || (!paired && ai < 0) || mi < 0) return []
     if (index >= 0 && !source) return []
     return parsed.rows.filter(r => index < 0 || r[index].trim() === source).map((r) => {
       const date = parseDateLoose(r[di] ?? '')
       let amount = parseAmountLoose(r[ai] ?? '')
       // DB convention: positive = spend. Bank exports usually show spending as
       // negative, so flip by default (matches our own CSV export format).
-      if (amount != null && spendNegative) amount = -amount
+      if (paired) {
+        const dr = r[debit]?.trim() || ''
+        const cr = r[credit]?.trim() || ''
+        const d = dr ? parseAmountLoose(dr) : 0
+        const c = cr ? parseAmountLoose(cr) : 0
+        amount = d == null || c == null || !!d === !!c ? null : Math.abs(d) - Math.abs(c)
+      } else if (amount != null && spendNegative) amount = -amount
       const merchant = (r[mi] ?? '').trim()
       const skipped = date == null || amount == null || merchant === ''
       return { date: date ?? '', amount: amount ?? 0, merchant, skipped, sourceAccount: source || undefined }
     })
       .filter(r => !r.date || ((!fromDate || r.date >= fromDate) && (!toDate || r.date <= toDate)))
-  }, [parsed, dateCol, amountCol, merchantCol, spendNegative, index, source, fromDate, toDate])
+  }, [parsed, dateCol, amountCol, merchantCol, paired, debit, credit, spendNegative, index, source, fromDate, toDate])
 
   const validCount = mappedRows.filter((r) => !r.skipped).length
   const skippedCount = mappedRows.filter((r) => r.skipped).length
 
   function reset() {
-    setAccountId('')
+    setAccountId(fixedAccountId || '')
     setSource('')
     setFromDate('')
     setToDate('')
@@ -135,6 +145,16 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
     setImporting(true)
     setError(null)
     try {
+      const account = activeAccounts.find(a => a.id === accountId)
+      if (account?.plaid_account_id?.startsWith('manual:card:')) {
+        const matches = await manualOverlaps(accountId, rows)
+        if (matches.length && !window.confirm([
+          'Possible duplicates in this account',
+          ...matches.slice(0, 5),
+          ...(matches.length > 5 ? [String(matches.length - 5) + ' more'] : []),
+          'These manual entries match CSV dates and amounts. Importing both could double count spending. Cancel to review the file or choose OK to import anyway.',
+        ].join('\n'))) return
+      }
       const result = await importTransactions(accountId as UUID, rows)
       // Refresh every supabase-backed query (transactions lists, spending plan, …).
       await qc.invalidateQueries({ queryKey: ['sb'] })
@@ -218,7 +238,7 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
               <select id="csv-source" className="h-10 rounded-md border bg-card px-2"
                 value={source} onChange={e => {
                   setSource(e.target.value)
-                  setAccountId('')
+                  setAccountId(fixedAccountId || '')
                   setFromDate('')
                   setToDate('')
                   setError(null)
@@ -240,9 +260,9 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
 
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="csv-account">Destination account</Label>
-            <Select value={accountId} onValueChange={setAccountId}>
+            <Select disabled={!!fixedAccountId} value={accountId} onValueChange={setAccountId}>
               <SelectTrigger id="csv-account">
-                <SelectValue placeholder="Choose a synced account" />
+                <SelectValue placeholder="Choose an account" />
               </SelectTrigger>
               <SelectContent>
                 {activeAccounts.map((a) => (
@@ -264,7 +284,7 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
                     ['Amount', amountCol, setAmountCol],
                     ['Merchant / description', merchantCol, setMerchantCol],
                   ] as const
-                ).map(([label, value, setValue]) => (
+                ).filter(([label]) => !paired || label !== 'Amount').map(([label, value, setValue]) => (
                   <div key={label} className="flex flex-col gap-1.5">
                     <Label>{label}</Label>
                     <Select value={value} onValueChange={setValue}>
@@ -283,13 +303,13 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
                 ))}
               </div>
 
-              <label className="flex items-center gap-2 text-sm">
+              {paired ? <p className="text-sm">Debits count as spending. Credits reduce spending.</p> : <label className="flex items-center gap-2 text-sm">
                 <Checkbox
                   checked={spendNegative}
                   onCheckedChange={(v) => setSpendNegative(v === true)}
                 />
                 Spending shown as negative in this file (typical bank export)
-              </label>
+              </label>}
 
               {mappedRows.length > 0 && (
                 <div className="rounded-md border border-border p-3 text-sm">
@@ -310,7 +330,7 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
                         <li key={i}>
                           {r.date} · {r.merchant} ·{' '}
                           {r.amount >= 0 ? '' : '−'}${Math.abs(r.amount).toFixed(2)}{' '}
-                          {r.amount >= 0 ? 'spent' : 'income'}
+                          {r.amount >= 0 ? 'spent' : 'credit'}
                         </li>
                       ))}
                   </ul>

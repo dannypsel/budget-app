@@ -41,7 +41,7 @@ export function bonusWindow(
   bonus: ChurnBonus,
 ): { start: string; end: string } | null {
   const start = bonus.spend_start_date ?? card.opened_date
-  if (!start) return null
+  if (!start || start > bonus.spend_by_date) return null
   return { start, end: bonus.spend_by_date }
 }
 

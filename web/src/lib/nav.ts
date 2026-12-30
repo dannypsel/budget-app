@@ -1,7 +1,6 @@
 import {
   CalendarRange, Eye, ChartPie, BarChart3,
   CreditCard,
-  Gift,
   Landmark,
   LayoutDashboard,
   ReceiptText,
@@ -22,7 +21,6 @@ export const sidebarNav: NavItem[] = [
   { label: "Investments", to: "/wealth", icon: ChartPie },
   { label: "Budgets", to: "/budgets", icon: Wallet },
   { label: "Churning", to: "/churning", icon: CreditCard },
-  { label: "Rewards", to: "/rewards", icon: Gift },
   { label: "Discretionary", to: "/discretionary", icon: Trophy },
   { label: "Reports", to: "/reports", icon: BarChart3 },
   { label: "Settings", to: "/settings", icon: Settings },

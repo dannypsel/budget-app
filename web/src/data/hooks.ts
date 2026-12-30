@@ -1047,6 +1047,14 @@ export function useChurnCard(id: UUID | null) {
   })
 }
 
+export function useSaveCardSetup() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: churningApi.saveCardSetup,
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['sb'] }),
+  })
+}
+
 export function useCreateChurnCard() {
   const qc = useQueryClient()
   return useMutation({

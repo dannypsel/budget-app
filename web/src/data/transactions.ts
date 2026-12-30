@@ -549,6 +549,28 @@ function syntheticId(accountId: UUID, row: ImportRow, occurrence: number): strin
   return occurrence === 0 ? base : `${base}:${occurrence}`
 }
 
+// A statement can contain the same purchase as a hand-entered row with
+// a different payee. Ask for review instead of silently merging equal amounts.
+export async function manualOverlaps(accountId: UUID, rows: ImportRow[]) {
+  const dates = rows.map(r => r.date).sort()
+  const candidates = new Set(rows.map(r => r.date + ':' + Math.round(r.amount * 100)))
+  const matches = []
+  for (let offset = 0; dates.length; offset += 500) {
+    const { data, error } = await supabase.from('transactions')
+      .select('id,date,amount,merchant_name')
+      .eq('account_id', accountId).like('plaid_transaction_id', 'manual:%')
+      .gte('date', dates[0]).lte('date', dates[dates.length - 1])
+      .order('id').range(offset, offset + 499)
+    if (error) throw error
+    for (const t of data || []) {
+      if (candidates.has(t.date + ':' + Math.round(Number(t.amount) * 100)))
+        matches.push(t.date + ' · ' + t.merchant_name + ' · $' + Number(t.amount).toFixed(2))
+    }
+    if (!data || data.length < 500) break
+  }
+  return matches
+}
+
 /** Insert CSV-imported transactions for `accountId`. Rows are upserted on the unique
  *  `plaid_transaction_id` with duplicates ignored, so re-imports don't double-count.
  *  Returns how many were newly inserted vs skipped as duplicates. user_id auto-stamps

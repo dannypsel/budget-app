@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { CardDialog } from './ChurningPage'
 import type { ChurnCard } from '@/types/domain'
@@ -12,11 +12,30 @@ vi.mock('@/data/hooks', () => ({
     { id: 'taken', name: 'Aspire', mask: '1000', plaid_item_id: 'other', is_active: true },
   ] }),
   useChurnCards: () => ({ data: [{ id: 'other', account_id: 'taken', card_name: 'Other owner' }] }),
-  useCreateChurnCard: () => ({}),
-  useUpdateChurnCard: () => ({ mutateAsync: save }),
+  useChurnBonuses: () => ({ data: [] }),
+  useSaveCardSetup: () => ({ mutateAsync: save }),
 }))
 
 describe('card account identity', () => {
+  it('saves a new manual account and bonus together and rejects reversed dates', async () => {
+    const user = userEvent.setup()
+    render(<CardDialog open onOpenChange={vi.fn()} card={null} />)
+    await user.type(screen.getByLabelText(/Card name/), 'Example')
+    await user.click(screen.getByText('Enable manual transaction tracking'))
+    expect(screen.getByLabelText(/Linked account/)).toBeDisabled()
+    await user.click(screen.getByText('Add signup bonus tracker'))
+    fireEvent.change(screen.getByLabelText('Opened date'), { target: { value: '2026-12-07' } })
+    await user.type(screen.getByLabelText(/Spend required/), '4000')
+    fireEvent.change(screen.getByLabelText(/Spend by/), { target: { value: '2026-03-07' } })
+    expect(screen.getByRole('button', { name: 'Add card' })).toBeDisabled()
+    fireEvent.change(screen.getByLabelText(/Spend by/), { target: { value: '2027-03-07' } })
+    await user.click(screen.getByRole('button', { name: 'Add card' }))
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({
+      target: null, manual: true,
+      offer: expect.objectContaining({ id: null, spend_required: 4000, spend_by_date: '2027-03-07' }),
+    }))
+  })
+
   it('distinguishes same-name feeds, rejects pre-opening activity and protects claimed accounts', async () => {
     const user = userEvent.setup()
     render(<CardDialog open onOpenChange={vi.fn()} card={{
@@ -42,6 +61,6 @@ describe('card account identity', () => {
     expect(select).toHaveDisplayValue(/1007.*Hidden/)
     await user.selectOptions(select, '')
     await user.click(screen.getByRole('button', { name: 'Save' }))
-    expect(save).toHaveBeenCalledWith({ id: 'first', patch: expect.objectContaining({ account_id: null, last4: '1007' }) })
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ target: 'first', fields: expect.objectContaining({ account_id: null, last4: '1007' }) }))
   })
 })

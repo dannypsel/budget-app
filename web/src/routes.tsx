@@ -12,7 +12,6 @@ import ChurningPage from '@/pages/ChurningPage'
 import DiscretionaryPage from '@/pages/DiscretionaryPage'
 import RecurringChargesPage from '@/pages/RecurringChargesPage'
 import ReportsPage from '@/pages/ReportsPage'
-import RewardsPage from '@/pages/RewardsPage'
 import SeparateAccountDetailPage from '@/pages/SeparateAccountDetailPage'
 import SettingsPage from '@/pages/SettingsPage'
 import DashboardPage from '@/pages/DashboardPage'
@@ -41,7 +40,7 @@ export const AppRouteTable = (
     <Route path="/reports" element={<ReportsPage />} />
     <Route path="/budgets" element={<BudgetsPage />} />
     <Route path="/retirement" element={<Navigate to="/" replace />} />
-    <Route path="/rewards" element={<RewardsPage />} />
+    <Route path="/rewards" element={<Navigate replace to="/churning" />} />
     <Route path="/discretionary" element={<DiscretionaryPage />} />
     <Route path="/churning" element={<ChurningPage />} />
     <Route path="/churning/:cardId" element={<ChurnCardDetailPage />} />

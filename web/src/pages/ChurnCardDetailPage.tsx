@@ -7,6 +7,12 @@ import { cardIsClosed } from '@/lib/cardStatus'
 // posted and pending purchases less refunds, excluding recognized benefit credits. When no account is
 // linked, progress shows as untracked and the card links to /accounts.
 
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { enableManualCard } from '@/data/churning'
+import CreateTransactionDialog from '@/components/finance/CreateTransactionDialog'
+import CsvImportDialog from '@/components/finance/CsvImportDialog'
+import { useAccounts, useCategories } from '@/data/hooks'
+import { useSearchParams } from 'react-router-dom'
 import { useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, Pencil, Plus, Trash2 } from 'lucide-react'
@@ -72,6 +78,24 @@ const STATUS_LABEL: Record<ChurnBonusStatus, string> = {
   failed: 'Failed',
 }
 
+function ManualActivity({ id }: { id: string }) {
+  const { data: accounts = [] } = useAccounts()
+  const { data: categories = [] } = useCategories()
+  const [action, setAction] = useState<'add' | 'import' | null>(null)
+  const destination = accounts.filter(a => a.id === id)
+  if (!destination.length) return <p className="mt-3 text-sm">An active account is required to add transactions.</p>
+  const close = (open: boolean) => { if (!open) setAction(null) }
+  return (
+    <div className="mt-4 flex flex-wrap items-center gap-2">
+      <Button size="sm" onClick={() => setAction('add')}>Add transaction</Button>
+      <Button variant="outline" size="sm" onClick={() => setAction('import')}>Import CSV</Button>
+      <Link className="text-sm text-primary" to={'/accounts/' + id}>View transactions →</Link>
+      <CreateTransactionDialog open={action === 'add'} onOpenChange={close} accounts={destination} categories={categories} />
+      {action === 'import' && <CsvImportDialog open onOpenChange={close} accounts={destination} fixedAccountId={id} />}
+    </div>
+  )
+}
+
 export default function ChurnCardDetailPage() {
   const { cardId } = useParams<{ cardId: string }>()
   const navigate = useNavigate()
@@ -79,6 +103,17 @@ export default function ChurnCardDetailPage() {
   const { data: bonuses = [] } = useChurnBonuses(cardId ?? null)
   const { data: credits = [] } = useChurnCredits(cardId ?? null)
   const { data: accounts = [] } = useCardAccounts()
+  const [params, setParams] = useSearchParams()
+  const requestedBonus = bonuses.find(b => b.id === params.get('bonus'))
+  const qc = useQueryClient()
+  const enable = useMutation({
+    mutationFn: enableManualCard,
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ['sb'] })
+      toast.success('Manual tracking enabled')
+    },
+    onError: error => toast.error(error.message),
+  })
   const [editOpen, setEditOpen] = useState(false)
   const [bonusDialog, setBonusDialog] = useState<{ bonus: ChurnBonus | null } | null>(null)
   const [creditDialog, setCreditDialog] = useState<{ credit: ChurnCredit | null } | null>(null)
@@ -200,12 +235,16 @@ export default function ChurnCardDetailPage() {
           <p className="mt-4 text-sm text-muted-foreground">{card.notes}</p>
         )}
         {!card.account_id && (
-          <p className="mt-4 rounded-lg bg-secondary-container/40 px-3 py-2 text-sm text-on-secondary-container">
-            Link this card to a real account to track bonus spend from transactions.{' '}
-            <button type="button" onClick={() => setEditOpen(true)} className="font-semibold underline">
-              Link an account
-            </button>
-          </p>
+          <div className="mt-4 rounded-lg bg-secondary-container/40 p-4 text-sm">
+            <p className="mb-3">Create a manual account for this card to track purchases and CSV imports without Plaid.</p>
+            <Button size="sm" disabled={enable.isPending} onClick={() => enable.mutate(card.id)}>
+              {enable.isPending ? 'Setting up…' : 'Enable manual tracking'}
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => setEditOpen(true)}>Link an existing account</Button>
+          </div>
+        )}
+        {account?.plaid_account_id?.startsWith('manual:card:') && !cardIsClosed(card, closed) && (
+          <ManualActivity id={account.id} />
         )}
       </section>
 
@@ -268,11 +307,16 @@ export default function ChurnCardDetailPage() {
       {editOpen && (
         <CardDialog open card={card} onOpenChange={setEditOpen} />
       )}
-      {bonusDialog && (
+      {(bonusDialog || requestedBonus) && (
         <BonusDialog
           cardId={card.id}
-          bonus={bonusDialog.bonus}
-          onOpenChange={(o) => !o && setBonusDialog(null)}
+          opened={card.opened_date}
+          bonus={requestedBonus ?? bonusDialog?.bonus ?? null}
+          onOpenChange={(o) => {
+            if (o) return
+            setBonusDialog(null)
+            if (requestedBonus) setParams({}, { replace: true })
+          }}
         />
       )}
       {creditDialog && (
@@ -326,7 +370,7 @@ function BonusRow({
           <p className="truncate text-base font-semibold text-foreground">{bonus.description}</p>
           <p className="mt-0.5 text-xs text-muted-foreground">
             {bonus.bonus_value ? `${bonus.bonus_value} · ` : ''}
-            by {formatShortDate(bonus.spend_by_date)}
+            by {formatShortDate(bonus.spend_by_date)}, {bonus.spend_by_date.slice(0, 4)}
           </p>
         </div>
         <span
@@ -370,8 +414,8 @@ function BonusRow({
       ) : (
         <p className="mt-3 text-xs text-muted-foreground">
           {!card.account_id
-            ? 'Link an account to track spend automatically.'
-            : 'Set the card opened date to anchor the spend window.'}
+            ? 'Enable manual tracking or link an account to track spend.'
+            : 'Check the start date and deadline for this bonus.'}
         </p>
       )}
 
@@ -770,10 +814,12 @@ export function CreditRow({
 // ─── Bonus dialog ───────────────────────────────────────────────────────────
 
 function BonusDialog({
+  opened,
   cardId,
   bonus,
   onOpenChange,
 }: {
+  opened: string | null
   cardId: string
   bonus: ChurnBonus | null
   onOpenChange: (open: boolean) => void
@@ -783,6 +829,8 @@ function BonusDialog({
   const [spendStart, setSpendStart] = useState(bonus?.spend_start_date ?? '')
   const [spendBy, setSpendBy] = useState(bonus?.spend_by_date ?? '')
   const [bonusValue, setBonusValue] = useState(bonus?.bonus_value ?? '')
+  const start = spendStart || opened || ''
+  const invalidDates = !!spendBy && spendBy < start
   const createBonus = useCreateChurnBonus()
   const updateBonus = useUpdateChurnBonus()
   const pending = createBonus.isPending || updateBonus.isPending
@@ -797,11 +845,12 @@ function BonusDialog({
       toast.error('Enter the spend-by date.')
       return
     }
+    if (invalidDates) return
     const input: ChurnBonusInsert = {
       card_id: cardId as ChurnBonus['card_id'],
       description: description.trim(),
       spend_required: required,
-      spend_start_date: spendStart || undefined,
+      spend_start_date: spendStart || null,
       spend_by_date: spendBy,
       bonus_value: bonusValue.trim() || undefined,
     }
@@ -866,16 +915,19 @@ function BonusDialog({
             <Input
               id="bonus-end"
               type="date"
+              min={start || undefined}
+              aria-invalid={invalidDates}
               value={spendBy}
               onChange={(e) => setSpendBy(e.target.value)}
             />
+            {invalidDates && <p role="alert" className="text-sm text-destructive">Choose a deadline on or after {start}. Check the year.</p>}
           </div>
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={pending}>
             Cancel
           </Button>
-          <Button onClick={save} disabled={pending}>
+          <Button onClick={save} disabled={pending || invalidDates}>
             {pending ? 'Saving…' : bonus ? 'Save' : 'Add bonus'}
           </Button>
         </DialogFooter>
