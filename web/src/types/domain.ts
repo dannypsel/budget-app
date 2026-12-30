@@ -46,6 +46,10 @@ export interface TransactionTag {
 
 /** transaction_splits row, with the embedded category. Same sign convention as the txn. */
 export interface TransactionSplit {
+  notes?: string | null
+  tag_names?: string[]
+  exclude_from_totals?: boolean
+  exclude_from_reports?: boolean
   id: UUID
   transaction_id: UUID
   category_id: UUID
@@ -77,6 +81,7 @@ export interface Transaction {
    *  through excludedFromReports(). */
   exclude_from_reports?: boolean
   transfer_group_id: UUID | null // non-null = one leg of a linked transfer
+  register_destination?: {id: string; name: string} | null
   transfer_reference?: {
     source: 'Simplifi'
     neutral?: 'Credit Card Payment'
@@ -179,10 +184,15 @@ export function isTransferCategory(t: Transaction): boolean {
  *  self-deposit is your own money moving, not earnings — Plaid tags it TRANSFER_IN).
  *  Pass already-counted (non-excluded) rows.
  *  The single source of truth for the reimbursements totals contract. */
+export function planAmount(t: Transaction): number {
+  if (!t.transaction_splits?.some(s => s.exclude_from_totals)) return t.amount
+  return t.transaction_splits.reduce((total, s) => total + (s.exclude_from_totals ? 0 : Math.round(s.amount * 100)), 0) / 100
+}
+
 export function sumIncome(txns: Transaction[]): number {
   return txns
     .filter((t) => t.amount < 0 && !t.is_reimbursement && !isTransferCategory(t))
-    .reduce((s, t) => s + Math.abs(t.amount), 0)
+    .reduce((s, t) => s + Math.abs(planAmount(t)), 0)
 }
 
 /** Month net spend = Σ positive spend (non-reimbursement) − Σ reimbursement credit
@@ -191,8 +201,8 @@ export function sumIncome(txns: Transaction[]): number {
  *  `category_spend` view's netting, at the whole-month grain. */
 export function sumNetSpend(txns: Transaction[]): number {
   return txns.reduce((s, t) => {
-    if (t.is_reimbursement) return s - Math.abs(t.amount)
-    return t.amount > 0 ? s + t.amount : s
+    if (t.is_reimbursement) return s - Math.abs(planAmount(t))
+    return t.amount > 0 ? s + planAmount(t) : s
   }, 0)
 }
 

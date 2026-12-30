@@ -8,8 +8,8 @@ let testDocuments: Documents
 // for server-side results (useTransactionSearch), hides the month nav, and clears back.
 // The matching SQL itself is covered by the backend integration tests (section 11).
 
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen } from '@testing-library/react'
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
+import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { expect, it, vi, afterEach, beforeEach } from 'vitest'
@@ -17,6 +17,11 @@ import AllTransactionsPage from './AllTransactionsPage'
 import { makeTxn, makeCategory } from '@/test/factories'
 
 vi.mock('@/lib/auth', () => ({ useAuth: () => ({ user: { id: 'register-test' } }) }))
+import { registerEdit } from '@/data/register'
+vi.mock('@/data/register', async original => ({
+  ...await original<typeof import('@/data/register')>(),
+  registerEdit: vi.fn(),
+}))
 vi.mock('@/data/transactions', () => ({
   uncategorizedSameMerchant: vi.fn().mockResolvedValue([]),
   SEARCH_LIMIT: 200,
@@ -35,7 +40,7 @@ const rangeTxns = [
 ]
 
 vi.mock('@/data/hooks', () => ({
-  useTransactionsMonthAll: () => ({ data: [monthTxn], isLoading: false }),
+  useTransactionsMonthAll: () => useQuery({queryKey:['sb','transactions','month'],initialData:[{...monthTxn}],queryFn:async()=>[{...monthTxn}] }),
   useSpendByCategory: () => ({ data: [] }),
   useUncategorized: () => ({ data: [] }),
   useCategories: () => ({ data: [] }),
@@ -89,7 +94,15 @@ vi.mock('@/data/txnExtras', async (orig) => ({
   fetchAttachmentCounts: vi.fn().mockResolvedValue(new Map()),
 }))
 
-beforeEach(() => { testDocuments = new Documents([], async () => {}, () => {}) })
+beforeEach(() => {
+  testDocuments = new Documents([], async () => {}, () => {})
+  monthTxn.exclude_from_totals=false
+  monthTxn.exclude_from_reports=false
+  vi.mocked(registerEdit).mockReset().mockImplementation(async(ids,patch)=>{
+    if(ids.includes(monthTxn.id)) Object.assign(monthTxn,patch)
+    return ids
+  })
+})
 afterEach(() => {
   vi.unstubAllGlobals()
 })
@@ -172,14 +185,17 @@ it('opens the transaction menu independently, excludes from each destination and
   const plan = screen.getByRole('menuitemcheckbox', { name: 'Spending Plan' })
   const reports = screen.getByRole('menuitemcheckbox', { name: 'Reports' })
   await user.click(plan)
-  expect(plan).toHaveAttribute('aria-checked', 'true')
+  await waitFor(()=>expect(plan).toHaveAttribute('aria-checked', 'true'))
   expect(reports).toHaveAttribute('aria-checked', 'false')
   await user.click(reports)
   await user.click(plan)
-  expect(JSON.parse(testDocuments.getItem('review')!)).toMatchObject({
-    transactionPlan: [],
-    transactionReports: ['txn-month'],
-  })
+  await waitFor(()=>expect(plan).toHaveAttribute('aria-checked','false'))
+  expect(reports).toHaveAttribute('aria-checked','true')
+  expect(vi.mocked(registerEdit).mock.calls).toEqual([
+    [['txn-month'], {exclude_from_totals:true}],
+    [['txn-month'], {exclude_from_reports:true}],
+    [['txn-month'], {exclude_from_totals:false}],
+  ])
   await user.click(screen.getByText('Edit transaction'))
   expect(await screen.findByRole('dialog')).toBeInTheDocument()
 })

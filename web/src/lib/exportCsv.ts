@@ -33,7 +33,7 @@ export function transactionsToCsv(
   const rows = txns.map((t) => [
     t.effective_date,
     displayName(t),
-    t.transfer_group_id && (t.transfer_peer || t.transfer_reference || t.transfer_kind === 'manual')
+    t.transfer_group_id && (t.register_destination || t.transfer_peer || t.transfer_reference || t.transfer_kind === 'manual')
       ? transferLabel(t) : t.categories?.name ?? '',
     (-t.amount).toFixed(2),
     accountsById?.get(t.account_id)?.name ?? '',

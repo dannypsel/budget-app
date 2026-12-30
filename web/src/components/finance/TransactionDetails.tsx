@@ -4,7 +4,8 @@
 // the dialog receives a snapshot row that doesn't refresh after each save.
 
 import { useMemo, useRef, useState } from 'react'
-import { hierarchical } from '@/lib/categoryTree'
+import { SplitFields } from './SplitFields'
+import { draftForSplit, splitDraft, startSplit } from './splitDraft'
 import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
@@ -176,7 +177,7 @@ export function TransactionDetails({ txn }: { txn: Transaction }) {
         </div>
       </div>
 
-      <SplitEditor txn={txn} onSaved={refresh} onError={onError} />
+      <SplitEditor key={txn.id} txn={txn} onSaved={() => qc.invalidateQueries({ queryKey: ['sb'] })} onError={onError} />
       <Attachments txn={txn} onError={onError} />
       <RuleAndRecurring txn={txn} />
     </div>
@@ -185,97 +186,58 @@ export function TransactionDetails({ txn }: { txn: Transaction }) {
 
 function SplitEditor({ txn, onSaved, onError }: { txn: Transaction; onSaved: () => void; onError: (e: unknown) => void }) {
   const { data: categories = [] } = useCategories()
-  const initial = () => txnSplits(txn).map((s) => ({ category_id: s.category_id, amount: String(s.amount) }))
-  const [open, setOpen] = useState(txnSplits(txn).length > 0)
-  const [rows, setRows] = useState(initial)
-  const [lastId, setLastId] = useState(txn.id)
-  if (txn.id !== lastId) {
-    setLastId(txn.id)
-    setRows(initial())
-    setOpen(txnSplits(txn).length > 0)
-  }
-  const parsed = rows.map((r) => ({ category_id: r.category_id, amount: Number(r.amount) || 0 }))
-  const remainder = extras.splitRemainder(txn.amount, parsed)
-  const valid = rows.every((r) => r.category_id) && (rows.length === 0 || remainder === 0)
+  const [saved, setSaved] = useState<extras.SplitInput[]>(() => txnSplits(txn))
+  const [rows, setRows] = useState(() => saved.map(line => draftForSplit(line, txn.amount)))
+  const [open, setOpen] = useState(saved.length > 0)
+  const [confirmRemove, setConfirmRemove] = useState(false)
+  const { lines, valid } = splitDraft(rows, txn.amount)
   const save = useMutation({
-    mutationFn: () => extras.replaceSplits(txn.id, txn.amount, parsed),
-    onSuccess: () => {
-      toast.success(rows.length ? 'Split saved' : 'Split removed')
+    mutationFn: (input: extras.SplitInput[]) => extras.replaceSplits(txn.id, txn.amount, input),
+    onSuccess: (_, input) => {
+      setSaved(input)
+      setRows(input.map(line => draftForSplit(line, txn.amount)))
+      setOpen(input.length > 0)
+      setConfirmRemove(false)
+      toast.success(input.length ? 'Split saved' : 'Split removed')
       onSaved()
     },
     onError,
   })
 
-  if (!open) {
-    return (
-      <button
-        type="button"
-        onClick={() => {
-          setOpen(true)
-          if (rows.length === 0) setRows([{ category_id: txn.category_id ?? '', amount: String(txn.amount) }, { category_id: '', amount: '0' }])
-        }}
-        className={cn(section, 'flex items-center gap-2 text-left text-sm font-medium text-foreground hover:bg-accent')}
-      >
-        <Split className="h-4 w-4 text-muted-foreground" aria-hidden /> Split transaction
-      </button>
-    )
-  }
+  if (!open) return (
+    <button type="button" onClick={() => {
+      setOpen(true)
+      if (!saved.length) setRows(startSplit(txn.category_id ?? ''))
+    }} className={cn(section, 'flex items-center gap-2 text-left text-sm font-medium text-foreground hover:bg-accent')}>
+      <Split className="h-4 w-4 text-muted-foreground" aria-hidden /> {saved.length ? 'Edit split' : 'Split transaction'}
+    </button>
+  )
+
   return (
-    <div className={section}>
-      <p className={label}>
-        <Split className="h-3.5 w-3.5" aria-hidden /> Split
-      </p>
-      <div className="flex flex-col gap-1.5">
-        {rows.map((r, i) => (
-          <div key={i} className="flex items-center gap-2">
-            <select
-              aria-label={`Split ${i + 1} category`}
-              value={r.category_id}
-              onChange={(e) => setRows((prev) => prev.map((x, j) => (j === i ? { ...x, category_id: e.target.value } : x)))}
-              className="min-w-0 flex-1 rounded-md border border-border bg-card px-2 py-1 text-sm"
-            >
-              <option value="">Category…</option>
-              {hierarchical(categories).map(({ c, label }) => (
-                <option key={c.id} value={c.id}>{label}</option>
-              ))}
-            </select>
-            <input
-              aria-label={`Split ${i + 1} amount`}
-              inputMode="decimal"
-              value={r.amount}
-              onChange={(e) => setRows((prev) => prev.map((x, j) => (j === i ? { ...x, amount: e.target.value } : x)))}
-              className="w-24 rounded-md border border-border bg-card px-2 py-1 text-right text-sm tabular-nums"
-            />
-            <button type="button" aria-label={`Remove split ${i + 1}`} onClick={() => setRows((prev) => prev.filter((_, j) => j !== i))} className="text-muted-foreground">
-              <Trash2 className="h-4 w-4" aria-hidden />
-            </button>
-          </div>
-        ))}
-      </div>
-      <div className="mt-2 flex items-center justify-between text-xs">
-        <button type="button" onClick={() => setRows((prev) => [...prev, { category_id: '', amount: String(remainder) }])} className="text-primary">
-          + Add split
-        </button>
-        <span className={cn('tabular-nums', remainder !== 0 && rows.length > 0 ? 'text-destructive' : 'text-muted-foreground')}>
-          Remaining {formatCurrency(remainder)}
-        </span>
-      </div>
-      <div className="mt-2 flex justify-end gap-2">
-        {txnSplits(txn).length > 0 && (
-          <button type="button" onClick={() => { setRows([]); save.mutate() }} className="rounded-full px-3 py-1 text-xs text-muted-foreground hover:bg-accent">
-            Remove split
+    <fieldset className={cn(section, 'min-w-0', saved.length && 'order-first')} disabled={save.isPending}>
+      <SplitFields rows={rows} setRows={setRows} categories={categories} amount={txn.amount} />
+      {confirmRemove ? (
+        <div className="mt-3 flex flex-wrap items-center justify-end gap-3 text-xs">
+          <span>Remove all split lines?</span>
+          <button type="button" onClick={() => setConfirmRemove(false)}>Cancel</button>
+          <button type="button" onClick={() => save.mutate([])} className="text-destructive">Confirm removal</button>
+        </div>
+      ) : (
+        <div className="mt-3 flex flex-wrap items-center justify-end gap-3 text-xs">
+          {!!saved.length && (
+            <button type="button" onClick={() => setConfirmRemove(true)} className="mr-auto text-destructive">Delete all splits</button>
+          )}
+          <button type="button" onClick={() => {
+            setRows(saved.map(line => draftForSplit(line, txn.amount)))
+            setOpen(false)
+          }}>Cancel</button>
+          <button type="button" disabled={!valid || save.isPending} onClick={() => save.mutate(lines)}
+            className="rounded-full bg-primary px-3 py-1.5 font-medium text-primary-foreground disabled:opacity-50">
+            Save split
           </button>
-        )}
-        <button
-          type="button"
-          disabled={!valid || rows.length === 0 || save.isPending}
-          onClick={() => save.mutate()}
-          className="rounded-full bg-primary px-3 py-1 text-xs font-medium text-primary-foreground disabled:opacity-50"
-        >
-          Save split
-        </button>
-      </div>
-    </div>
+        </div>
+      )}
+    </fieldset>
   )
 }
 

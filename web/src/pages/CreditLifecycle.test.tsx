@@ -52,6 +52,8 @@ vi.mock('@/data/hooks', async () => {
       }
     },
     useUpdateChurnBonus: () => ({ mutateAsync: update }),
+    useUpdateChurnCredit: () => ({ mutateAsync: vi.fn() }),
+    useCreateChurnCredit: () => ({ mutateAsync: vi.fn() }),
   }
 })
 vi.mock('@/lib/documents', () => ({

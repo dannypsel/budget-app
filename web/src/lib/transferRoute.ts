@@ -25,6 +25,7 @@ export function referenceFor(t: Transaction) {
  * leg but never grants navigation or changes balances. Keep explicit generic
  * transfer labels distinct from the actual route in the details panel. */
 export function transferLabel(t: Transaction) {
+  if (t.transfer_kind === "one_sided" && t.register_destination) return t.register_destination.name
   const ref = referenceFor(t)
   if (ref && ref.account === null && t.transfer_kind !== 'manual')
     return ref.neutral === 'Credit Card Payment' ? 'Credit Card Payment' : 'Transfer'

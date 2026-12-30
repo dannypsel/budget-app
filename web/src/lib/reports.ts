@@ -45,7 +45,12 @@ export interface ReportExcludes {
  *  on a NON-transfer row — user-hidden/user-excluded rows — the same split the
  *  Spending Plan totals use. */
 export function applyExcludes(txns: Transaction[], opts: ReportExcludes): Transaction[] {
-  return txns.filter((t) => {
+  const visible = opts.excludeIgnored ? txns.flatMap(t=>{
+    if (!t.transaction_splits?.some(s=>s.exclude_from_reports))return [t]
+    const parts=t.transaction_splits.filter(s=>!s.exclude_from_reports)
+    return parts.length?[{...t,transaction_splits:parts,amount:parts.reduce((n,s)=>n+Number(s.amount),0)}]:[]
+  }) : txns
+  return visible.filter((t) => {
     if (opts.excludeTransfers && isTransfer(t)) return false
     if (opts.excludeIgnored && !isTransfer(t) && (excludedFromReports(t) || t.hidden || t.categories?.exclude_from_reports))
       return false

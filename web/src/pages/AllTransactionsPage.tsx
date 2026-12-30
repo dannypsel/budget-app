@@ -1,3 +1,10 @@
+import { InlineEditor } from '@/features/transactions/InlineEditor'
+import { RegisterBatch, RouteDialog, type ActionField } from '@/features/transactions/RegisterActions'
+import { sortRegister } from '@/features/transactions/gridLayout'
+import { useRegisterFilters } from '@/features/transactions/RegisterFilters'
+import { inlinePatch, registerEdit } from '@/data/register'
+import { upsertCategory } from '@/data/categories'
+import type { Account } from '@/types/domain'
 // Transactions — terracotta/sage layout: search + month filter chips up top, day-grouped
 // list in the main column, and (desktop) a right sidebar with the monthly spending summary
 // and Top Category cards derived from the already-fetched month of transactions.
@@ -11,7 +18,7 @@
 import { createElement, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { hierarchical } from '@/lib/categoryTree'
 import { Link, useSearchParams } from 'react-router-dom'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { LARGE_THRESHOLD, last30Days, matchesQueue, type ReviewQueue } from '@/lib/reviewQueues'
 import { fetchAttachmentCounts } from '@/data/txnExtras'
 import { toast } from 'sonner'
@@ -52,7 +59,11 @@ import { RegisterMenu } from '@/features/transactions/RegisterMenu'
 import { RuleAndRecurring } from '@/components/finance/TransactionDetails'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { useReviewPrefs } from '@/lib/reviewPrefs'
-import { TransactionTable, type RegisterColumns, type RegisterSort } from '@/features/transactions/TransactionTable'
+import {
+  TransactionTable,
+  type RegisterColumns,
+  type RegisterSort,
+} from '@/features/transactions/TransactionTable'
 import { allAccountsTotal } from '@/lib/accountTotals'
 import { TransactionSearchBox } from '@/features/transactions/TransactionSearchBox'
 import { FlowAnalysisTab } from '@/features/transactions/FlowAnalysisTab'
@@ -73,7 +84,6 @@ import { categoryTint, categorySeriesColor } from '@/lib/categoryColors'
 import { CountUp } from '@/lib/motion'
 import {
   useBulkCategorizeMerchant,
-  useBulkSetCategoryByIds,
   useAccounts,
   useAccountsWithBalance,
   useCategories,
@@ -97,6 +107,7 @@ import {
   displayName,
   merchantKey,
   sumIncome,
+  planAmount,
   sumNetSpend,
   type NeedWant,
   type SpendPattern,
@@ -164,7 +175,12 @@ function CollapsibleCard({
     })
   return (
     <As aria-label={ariaLabel} className="card-surface">
-      <button type="button" onClick={toggle} aria-expanded={open} className="flex w-full items-center justify-between px-5 py-4 text-left">
+      <button
+        type="button"
+        onClick={toggle}
+        aria-expanded={open}
+        className="flex w-full items-center justify-between px-5 py-4 text-left"
+      >
         <span className="text-lg font-semibold text-foreground">{title}</span>
         <span className="flex h-7 w-7 items-center justify-center rounded-md bg-surface-container-low text-muted-foreground">
           {open ? <ChevronUp className="h-4 w-4" aria-hidden /> : <ChevronDown className="h-4 w-4" aria-hidden />}
@@ -177,7 +193,17 @@ function CollapsibleCard({
 
 /** PocketLens month summary (Spent / Income / daily spend / Top Category), kept as
  *  a collapsible card above the register. */
-function MonthSummaryCard({ month, spent, income, counted }: { month: Date; spent: number; income: number; counted: Transaction[] }) {
+function MonthSummaryCard({
+  month,
+  spent,
+  income,
+  counted,
+}: {
+  month: Date
+  spent: number
+  income: number
+  counted: Transaction[]
+}) {
   const { data: spendRows = [] } = useSpendByCategory(month)
   const daysInMonth = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate()
   const { daily, maxDay } = useMemo(() => {
@@ -185,7 +211,7 @@ function MonthSummaryCard({ month, spent, income, counted }: { month: Date; spen
     for (const t of counted) {
       if (t.amount <= 0) continue
       const day = Number(t.effective_date.slice(8, 10))
-      if (day >= 1 && day <= daysInMonth) daily[day - 1] += t.amount
+      if (day >= 1 && day <= daysInMonth) daily[day - 1] += planAmount(t)
     }
     let maxDay = 0
     daily.forEach((v, i) => {
@@ -194,17 +220,28 @@ function MonthSummaryCard({ month, spent, income, counted }: { month: Date; spen
     return { daily, maxDay }
   }, [counted, daysInMonth])
   const maxSpend = Math.max(...daily, 1)
-  const top = spendRows[0] && spendRows[0].total > 0 ? { category: spendRows[0].category, amount: spendRows[0].total } : null
+  const top =
+    spendRows[0] && spendRows[0].total > 0 ? { category: spendRows[0].category, amount: spendRows[0].total } : null
   const topPct = top && spent > 0 ? Math.round((top.amount / spent) * 100) : 0
   const monthShort = month.toLocaleDateString(undefined, { month: 'short' })
 
   return (
-    <CollapsibleCard title={`Summary · ${formatMonthLabel(month)}`} defaultOpen storageKey="pocketlens.txnSummaryOpen" as="aside" ariaLabel="Month summary">
+    <CollapsibleCard
+      title={`Summary · ${formatMonthLabel(month)}`}
+      defaultOpen
+      storageKey="pocketlens.txnSummaryOpen"
+      as="aside"
+      ariaLabel="Month summary"
+    >
       <div className="grid gap-6 md:grid-cols-[1fr_1fr_1.4fr]">
         <div>
           {/* Wording keeps "Spent" + "Income" on the page — e2e smoke asserts both in this aside. */}
           <p className="text-sm text-muted-foreground">Spent</p>
-          <CountUp value={spent} format={(n) => formatCurrency(n)} className="block text-2xl font-bold tabular-nums text-foreground" />
+          <CountUp
+            value={spent}
+            format={(n) => formatCurrency(n)}
+            className="block text-2xl font-bold tabular-nums text-foreground"
+          />
           <p className="mt-2 flex items-center gap-1 text-sm">
             <span className="text-muted-foreground">Income</span>
             <span className="ml-auto font-semibold tabular-nums text-money-income">+{formatCurrency(income)}</span>
@@ -232,7 +269,10 @@ function MonthSummaryCard({ month, spent, income, counted }: { month: Date; spen
           <div className="flex items-center gap-3">
             <span
               aria-hidden="true"
-              style={{ backgroundColor: categoryTint(top.category.color), color: categorySeriesColor(top.category) }}
+              style={{
+                backgroundColor: categoryTint(top.category.color),
+                color: categorySeriesColor(top.category),
+              }}
               className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full"
             >
               {createElement(iconForSymbol(top.category.icon), { className: 'h-5 w-5' })}
@@ -253,13 +293,19 @@ function MonthSummaryCard({ month, spent, income, counted }: { month: Date; spen
   )
 }
 
-const PER_MONTH_FACTORS: Record<string, number> = { weekly: 52 / 12, biweekly: 26 / 12, monthly: 1, yearly: 1 / 12 }
+const PER_MONTH_FACTORS: Record<string, number> = {
+  weekly: 52 / 12,
+  biweekly: 26 / 12,
+  monthly: 1,
+  yearly: 1 / 12,
+}
 
 /** Simplifi's Reminders card, fed by PocketLens's detected recurring series. */
 function RemindersCard() {
   const { data: series = [] } = useRecurringSeries()
   const active = useMemo(
-    () => series.filter((s) => s.status !== 'ignored').sort((a, b) => a.nextExpected.localeCompare(b.nextExpected)),
+    () =>
+      series.filter((s) => s.status !== 'ignored').sort((a, b) => a.nextExpected.localeCompare(b.nextExpected)),
     [series],
   )
   const monthly = active.reduce((sum, s) => sum + Math.abs(s.avgAmount) * (PER_MONTH_FACTORS[s.cadence] ?? 1), 0)
@@ -274,19 +320,32 @@ function RemindersCard() {
           </p>
           <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {active.slice(0, 9).map((s) => (
-              <li key={s.merchantKey} className="flex items-center gap-2 rounded-lg border border-border px-3 py-2">
+              <li
+                key={s.merchantKey}
+                className="flex items-center gap-2 rounded-lg border border-border px-3 py-2"
+              >
                 <RotateCcw className="h-4 w-4 shrink-0 text-primary" aria-hidden />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-sm text-foreground">{s.displayName}</span>
                   <span className="block text-xs text-muted-foreground">
-                    Next {new Date(`${s.nextExpected}T00:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · {s.cadence}
+                    Next{' '}
+                    {new Date(`${s.nextExpected}T00:00:00`).toLocaleDateString(undefined, {
+                      month: 'short',
+                      day: 'numeric',
+                    })}{' '}
+                    · {s.cadence}
                   </span>
                 </span>
-                <span className="text-sm tabular-nums text-foreground">{formatCurrency(Math.abs(s.avgAmount))}</span>
+                <span className="text-sm tabular-nums text-foreground">
+                  {formatCurrency(Math.abs(s.avgAmount))}
+                </span>
               </li>
             ))}
           </ul>
-          <Link to="/recurring" className="mt-3 inline-flex items-center gap-1 text-sm font-semibold text-primary hover:underline">
+          <Link
+            to="/recurring"
+            className="mt-3 inline-flex items-center gap-1 text-sm font-semibold text-primary hover:underline"
+          >
             See all recurring <ArrowUpRight className="h-3.5 w-3.5" aria-hidden />
           </Link>
         </>
@@ -317,7 +376,10 @@ function AccountsPanel() {
       return !prev
     })
   return (
-    <section aria-label="Accounts panel" className="relative -my-4 hidden shrink-0 border-r border-border bg-card xl:block">
+    <section
+      aria-label="Accounts panel"
+      className="relative -my-4 hidden shrink-0 border-r border-border bg-card xl:block"
+    >
       <button
         type="button"
         onClick={toggle}
@@ -363,9 +425,11 @@ export default function AllTransactionsPage() {
   const [rangePreset, setRangePreset] = useState<RangePreset>(() =>
     searchParams.get('range') === 'last-30-days' ? 'last-30-days' : 'month',
   )
-  const inRangeMode = rangePreset !== 'month'
+  const [customDates, setCustomDates] = useState<{ start: string; end: string } | null>(null)
+  const inRangeMode = !!customDates || rangePreset !== 'month'
   const rangeBounds = useMemo(() => {
     const now = new Date()
+    if (customDates) return customDates
     const end = toISODate(now)
     const firstOf = (yy: number, mm: number) => toISODate(new Date(yy, mm, 1))
     switch (rangePreset) {
@@ -382,7 +446,7 @@ export default function AllTransactionsPage() {
       default:
         return { start: '', end: '' }
     }
-  }, [rangePreset])
+  }, [rangePreset, customDates])
   const rangeQuery = useTransactionsRange(rangeBounds.start, rangeBounds.end, {
     enabled: inRangeMode,
   })
@@ -416,7 +480,6 @@ export default function AllTransactionsPage() {
   const [searchOpen, setSearchOpen] = useState(() => !!searchParams.get('q'))
   const [createOpen, setCreateOpen] = useState(false)
   const setReviewed = useSetReviewed()
-  const bulkSetCategoryByIds = useBulkSetCategoryByIds()
 
   // /add-transaction deep-links here with ?tab=add-transaction: open the
   // create dialog once, then clean the param so a refresh doesn't reopen it.
@@ -452,10 +515,7 @@ export default function AllTransactionsPage() {
   })
 
   // Build an id→Account map for the row-level account label.
-  const accountsById = useMemo(
-    () => new Map(accountsList.map((a) => [a.id, a])),
-    [accountsList],
-  )
+  const accountsById = useMemo(() => new Map(accountsList.map((a) => [a.id, a])), [accountsList])
 
   const [prefs, saveReview] = useReviewPrefs()
   const [ruleTxn, setRuleTxn] = useState<Transaction | null>(null)
@@ -478,7 +538,8 @@ export default function AllTransactionsPage() {
       }
       if (stats.rules_applied || stats.ai_applied || stats.from_cache)
         await qc.invalidateQueries({ queryKey: ['sb'] })
-      if (stats.status === 'disabled') toast(`AI off · ${stats.rules_applied} categorized · ${stats.needs_review} need review`)
+      if (stats.status === 'disabled')
+        toast(`AI off · ${stats.rules_applied} categorized · ${stats.needs_review} need review`)
       else if (stats.status === 'misconfigured')
         toast.error('AI provider misconfigured — check the backend API key')
       else {
@@ -509,14 +570,15 @@ export default function AllTransactionsPage() {
   const debouncedQuery = useDebouncedValue(searchText)
   const searching = searchText.trim().length > 0
   const parsedQuery = useMemo(() => parseQuery(debouncedQuery), [debouncedQuery])
-  const dslSearch = parsedQuery.constraints.length > 0
+  const dslSearch = parsedQuery.constraints.length > 0 || (!!customDates && searching)
   const dslWindow = useMemo(() => {
     const today = toISODate(new Date())
+    if (customDates) return customDates
     const w = dateWindow(parsedQuery)
     const lo = w && w[0] > '2000-01-01' ? w[0] : '2000-01-01'
     const hi = w && w[1] < today ? w[1] : today
     return { start: lo, end: hi }
-  }, [parsedQuery])
+  }, [parsedQuery, customDates])
   const dslQuery = useTransactionsRange(dslWindow.start, dslWindow.end, { enabled: dslSearch })
   const search = useTransactionSearch(dslSearch ? '' : debouncedQuery)
   const categoriesById = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories])
@@ -530,13 +592,7 @@ export default function AllTransactionsPage() {
   const textQuery = dslSearch ? dslQuery : search
   const activeTxns = useMemo(
     () =>
-      searching
-        ? dslSearch
-          ? dslResults
-          : (search.data ?? [])
-        : inRangeMode
-          ? (rangeQuery.data ?? [])
-          : txns,
+      searching ? (dslSearch ? dslResults : (search.data ?? [])) : inRangeMode ? (rangeQuery.data ?? []) : txns,
     [searching, dslSearch, dslResults, search.data, inRangeMode, rangeQuery.data, txns],
   )
   const activeLoading = searching ? textQuery.isPending : inRangeMode ? rangeQuery.isPending : isLoading
@@ -564,36 +620,92 @@ export default function AllTransactionsPage() {
   // Text matching is server-side; here we only apply the category/hidden/quick
   // filters over the active set (month rows, range rows, or search results),
   // then the chosen sort. Default order is the fetch order (date desc).
+  const { data: series } = useRecurringSeries()
+  const recurringKeys = useMemo(
+    () =>
+      new Set(
+        (series ?? []).filter((r) => r.status !== 'ignored' && r.status !== 'removed').map((r) => r.merchantKey),
+      ),
+    [series],
+  )
+  const advanced = useRegisterFilters({
+    transactions: activeTxns,
+    accountsById,
+    categories,
+    prefs,
+    recurringKeys,
+    attachmentCounts,
+    onDateRangeChange: setCustomDates,
+  })
   const filtered = useMemo(() => {
-    const rows = activeTxns.filter((t) => {
+    const rows = advanced.rows.filter((t) => {
       if (hiddenOnly && !t.hidden) return false
       if (filterIds.size > 0 && !(t.category_id && filterIds.has(t.category_id))) return false
       if (needWantFilter && t.need_want !== needWantFilter) return false
       if (spendPatternFilter && t.spend_pattern !== spendPatternFilter) return false
       return quickFilter === 'none' || matchesQueue(t, quickFilter)
     })
-    switch (sortKey) {
-      case 'date-asc':
-        return [...rows].reverse()
-      case 'amount-desc':
-        return [...rows].sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount))
-      case 'amount-asc':
-        return [...rows].sort((a, b) => Math.abs(a.amount) - Math.abs(b.amount))
-      case 'payee':
-        return [...rows].sort((a, b) => displayName(a).localeCompare(displayName(b)))
-      default:
-        return rows
-    }
-  }, [activeTxns, filterIds, hiddenOnly, needWantFilter, spendPatternFilter, quickFilter, sortKey])
+    const ordered = sortRegister(rows, sortKey, accountsById)
+    // Navigation and CSV follow the same Pending-first order as the default grid.
+    return sortKey.startsWith('date-')
+      ? [...ordered.filter((t) => t.pending), ...ordered.filter((t) => !t.pending)]
+      : ordered
+  }, [
+    advanced.rows,
+    accountsById,
+    filterIds,
+    hiddenOnly,
+    needWantFilter,
+    spendPatternFilter,
+    quickFilter,
+    sortKey,
+  ])
 
-  const selectedTxns = useMemo(
-    () => filtered.filter((t) => selectedIds.has(t.id)),
-    [filtered, selectedIds],
-  )
-  const selectedTotal = useMemo(
-    () => selectedTxns.reduce((s, t) => s - t.amount, 0),
-    [selectedTxns],
-  )
+  const [batch, setBatch] = useState<{ rows: Transaction[]; initial: ActionField } | null>(null)
+  const [route, setRoute] = useState<{ txn: Transaction; account: Account | null } | null>(null)
+  const currentIndex = filtered.findIndex((t) => t.id === selected?.id)
+  const clearSelection = () => setSelectedIds(new Set())
+  const reviewMany = useMutation({
+    mutationFn: (rows: Transaction[]) =>
+      registerEdit(
+        rows.map((t) => t.id),
+        { reviewed: !rows.every((t) => t.reviewed) },
+      ),
+    onSuccess: async () => {
+      clearSelection()
+      await qc.invalidateQueries({ queryKey: ['sb', 'transactions'] })
+    },
+    onError: (e) => toast.error(e.message),
+  })
+  async function editCell(txn: Transaction, change: Partial<Transaction>) {
+    try {
+      if ('category_id' in change && !txn.is_reimbursement) {
+        await pickCategory(txn, change.category_id ?? null)
+      } else {
+        await registerEdit([txn.id], inlinePatch(change))
+        await qc.invalidateQueries({ queryKey: ['sb'] })
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Could not save change')
+    }
+  }
+  async function createCategory(name: string, txn: Transaction) {
+    try {
+      const category = await upsertCategory({
+        name,
+        color: '#287C70',
+        icon: 'tag',
+        kind: txn.amount < 0 && !txn.is_reimbursement ? 'income' : 'spend',
+      })
+      await qc.invalidateQueries({ queryKey: ['sb', 'categories'] })
+      await editCell(txn, { category_id: category.id })
+    } catch {
+      toast.error('Could not create category')
+    }
+  }
+
+  const selectedTxns = useMemo(() => filtered.filter((t) => selectedIds.has(t.id)), [filtered, selectedIds])
+  const selectedTotal = useMemo(() => selectedTxns.reduce((s, t) => s - t.amount, 0), [selectedTxns])
 
   function toggleSelect(t: Transaction) {
     setSelectedIds((prev) => {
@@ -607,10 +719,7 @@ export default function AllTransactionsPage() {
   // Month filter chips — most recent first, extendable via the "Earlier" button.
   const monthOptions = useMemo(() => {
     const now = new Date()
-    const list = Array.from(
-      { length: monthsShown },
-      (_, i) => new Date(now.getFullYear(), now.getMonth() - i, 1),
-    )
+    const list = Array.from({ length: monthsShown }, (_, i) => new Date(now.getFullYear(), now.getMonth() - i, 1))
     // Keep the selected month visible even if it's outside the shown window.
     if (!list.some((m) => sameMonth(m, month))) list.push(month)
     return list
@@ -636,9 +745,7 @@ export default function AllTransactionsPage() {
   /** Export the currently-shown transactions (month or search results, after filters) to CSV. */
   function exportCsv() {
     if (filtered.length === 0) return
-    const stamp = searching
-      ? 'search'
-      : `${month.getFullYear()}-${String(month.getMonth() + 1).padStart(2, '0')}`
+    const stamp = searching ? 'search' : `${month.getFullYear()}-${String(month.getMonth() + 1).padStart(2, '0')}`
     downloadCsv(`transactions-${stamp}.csv`, transactionsToCsv(filtered, accountsById))
   }
 
@@ -651,8 +758,13 @@ export default function AllTransactionsPage() {
     'last-12': 'Last 12 months',
     'all-time': 'All time',
   }
-  const rangeLabel = searching ? 'Search results' : RANGE_LABELS[rangePreset]
+  const rangeLabel = customDates
+    ? customDates.start + ' – ' + customDates.end
+    : searching
+      ? 'Search results'
+      : RANGE_LABELS[rangePreset]
   function pickDate(v: string) {
+    advanced.clearDate()
     if (v.startsWith('m:')) {
       const [y, m] = v.slice(2).split('-').map(Number)
       setMonth(new Date(y, m - 1, 1))
@@ -662,7 +774,9 @@ export default function AllTransactionsPage() {
   const quickChip = (active: boolean) =>
     cn(
       'rounded-md border px-3 py-1 text-sm transition-colors',
-      active ? 'border-primary bg-primary/10 font-medium text-primary' : 'border-border bg-card text-foreground hover:bg-surface-container-high',
+      active
+        ? 'border-primary bg-primary/10 font-medium text-primary'
+        : 'border-border bg-card text-foreground hover:bg-surface-container-high',
     )
 
   return (
@@ -672,8 +786,12 @@ export default function AllTransactionsPage() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h1 className="text-2xl font-semibold text-foreground md:text-[1.75rem]">Transactions</h1>
           <div className="flex items-center gap-4 text-sm font-semibold text-primary">
-            <Link className="rounded-full bg-primary/10 px-4 py-3" to="/transactions/review">Review transactions</Link>
-            <Link className="hover:underline" to="/transactions/statements">Statements</Link>
+            <Link className="rounded-full bg-primary/10 px-4 py-3" to="/transactions/review">
+              Review transactions
+            </Link>
+            <Link className="hover:underline" to="/transactions/statements">
+              Statements
+            </Link>
           </div>
         </div>
 
@@ -692,13 +810,17 @@ export default function AllTransactionsPage() {
 
           <TabsContent value="transactions" className="mt-4 flex flex-col gap-4">
             <AllAccountsCard />
-            {!searching && !inRangeMode && <MonthSummaryCard month={month} spent={spent} income={income} counted={counted} />}
+            {!searching && !inRangeMode && (
+              <MonthSummaryCard month={month} spent={spent} income={income} counted={counted} />
+            )}
             <RemindersCard />
 
             <section className="card-surface p-4 md:p-5">
               <div className="flex flex-wrap items-center gap-3">
                 <h2 className="text-lg font-semibold text-foreground">Transactions</h2>
-                <span className="text-sm text-muted-foreground underline decoration-dotted underline-offset-4">{rangeLabel}</span>
+                <span className="text-sm text-muted-foreground underline decoration-dotted underline-offset-4">
+                  {rangeLabel}
+                </span>
                 <div className="ml-auto flex flex-wrap items-center gap-2">
                   <ToolbarButton
                     icon={SearchIcon}
@@ -707,7 +829,10 @@ export default function AllTransactionsPage() {
                     onClick={() => setSearchOpen((o) => !o)}
                   />
                   <ToolbarMenu icon={CalendarDays} label="Date" ariaLabel="Date range">
-                    <DropdownMenuRadioGroup value={inRangeMode ? rangePreset : monthValue(month)} onValueChange={pickDate}>
+                    <DropdownMenuRadioGroup
+                      value={inRangeMode ? rangePreset : monthValue(month)}
+                      onValueChange={pickDate}
+                    >
                       <DropdownMenuLabel>Range</DropdownMenuLabel>
                       <DropdownMenuRadioItem value="last-30-days">Last 30 days</DropdownMenuRadioItem>
                       <DropdownMenuRadioItem value="last-3">Last 3 months</DropdownMenuRadioItem>
@@ -731,14 +856,19 @@ export default function AllTransactionsPage() {
                       <ChevronLeft aria-hidden className="mr-1 h-4 w-4" /> Earlier months
                     </DropdownMenuItem>
                   </ToolbarMenu>
+                  {advanced.controls}
                   <ToolbarMenu
                     icon={Filter}
-                    label={filterCount > 0 ? `Filter (${filterCount})` : 'Filter'}
+                    label={filterCount > 0 ? `Filter (${filterCount})` : 'More filters'}
                     ariaLabel={filterCount > 0 ? `Filters, ${filterCount} active` : 'Filters'}
                     contentClassName="w-60"
                   >
                     <DropdownMenuLabel>Show</DropdownMenuLabel>
-                    <DropdownMenuCheckboxItem checked={hiddenOnly} onCheckedChange={setHiddenOnly} onSelect={(e) => e.preventDefault()}>
+                    <DropdownMenuCheckboxItem
+                      checked={hiddenOnly}
+                      onCheckedChange={setHiddenOnly}
+                      onSelect={(e) => e.preventDefault()}
+                    >
                       Hidden only
                     </DropdownMenuCheckboxItem>
                     <DropdownMenuSeparator />
@@ -766,7 +896,9 @@ export default function AllTransactionsPage() {
                     ))}
                     <DropdownMenuSeparator />
                     <DropdownMenuSub>
-                      <DropdownMenuSubTrigger>Categories{filterIds.size > 0 ? ` (${filterIds.size})` : ''}</DropdownMenuSubTrigger>
+                      <DropdownMenuSubTrigger>
+                        Categories{filterIds.size > 0 ? ` (${filterIds.size})` : ''}
+                      </DropdownMenuSubTrigger>
                       <DropdownMenuSubContent className="max-h-80 w-60 overflow-y-auto">
                         {hierarchical(categories).map(({ c, label }) => (
                           <DropdownMenuCheckboxItem
@@ -788,7 +920,7 @@ export default function AllTransactionsPage() {
                       </DropdownMenuSubContent>
                     </DropdownMenuSub>
                   </ToolbarMenu>
-                  <DropdownMenu>
+                  <DropdownMenu modal={false}>
                     <DropdownMenuTrigger asChild>
                       <ToolbarButton icon={MoreVertical} aria-label="More actions" />
                     </DropdownMenuTrigger>
@@ -829,12 +961,17 @@ export default function AllTransactionsPage() {
                 <button
                   type="button"
                   onClick={() => {
+                    advanced.clearDate()
                     setRangePreset('month')
                     setMonth(new Date())
                     setSearchText('')
                   }}
-                  aria-pressed={rangePreset === 'month' && sameMonth(month, new Date()) && !searching}
-                  className={quickChip(rangePreset === 'month' && sameMonth(month, new Date()) && !searching)}
+                  aria-pressed={
+                    !customDates && rangePreset === 'month' && sameMonth(month, new Date()) && !searching
+                  }
+                  className={quickChip(
+                    !customDates && rangePreset === 'month' && sameMonth(month, new Date()) && !searching,
+                  )}
                 >
                   This month
                 </button>
@@ -863,72 +1000,80 @@ export default function AllTransactionsPage() {
                   ${LARGE_THRESHOLD.toLocaleString()}+
                 </button>
                 {uncategorized.length > 0 && (
-                  <button type="button" onClick={() => setReviewOpen(true)} className="ml-auto text-sm font-medium text-primary hover:underline">
+                  <button
+                    type="button"
+                    onClick={() => setReviewOpen(true)}
+                    className="ml-auto text-sm font-medium text-primary hover:underline"
+                  >
                     {uncategorized.length} to categorize · Review
                   </button>
                 )}
               </div>
 
-              {selectedIds.size > 0 && (
-                <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg bg-primary/5 p-2">
-                  <span className="rounded-md bg-primary px-3 py-1 text-sm font-medium text-primary-foreground tabular-nums">
-                    {selectedIds.size} selected · {formatCurrency(selectedTotal)}
-                  </span>
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <ToolbarButton label="Categorize" caret />
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="start" className="max-h-96 w-52 overflow-y-auto">
-                      <DropdownMenuLabel>Set category</DropdownMenuLabel>
-                      <DropdownMenuItem
-                        onSelect={() => {
-                          bulkSetCategoryByIds.mutate({ ids: [...selectedIds], categoryId: null })
-                          setSelectedIds(new Set())
-                        }}
-                      >
-                        Uncategorized
-                      </DropdownMenuItem>
-                      {hierarchical(categories).map(({ c, label }) => (
+              {selectedTxns.length > 0 && (
+                <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg bg-primary/10 p-2 text-sm [&_button]:rounded-md [&_button]:px-2 [&_button]:py-1 hover:[&_button]:bg-background">
+                  <button
+                    title="Copy selected total"
+                    className="font-semibold text-primary"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(formatCurrency(selectedTotal))
+                        toast.success('Total copied')
+                      } catch {
+                        toast.error('Could not access clipboard')
+                      }
+                    }}
+                  >
+                    {selectedTxns.length} selected · {formatCurrency(selectedTotal)}
+                  </button>
+                  <button onClick={() => setBatch({ rows: selectedTxns, initial: 'merchant_name' })}>
+                    Rename payee
+                  </button>
+                  <button onClick={() => setBatch({ rows: selectedTxns, initial: 'category_id' })}>
+                    Edit category
+                  </button>
+                  <button disabled={reviewMany.isPending} onClick={() => reviewMany.mutate(selectedTxns)}>
+                    {selectedTxns.every((t) => t.reviewed) ? 'Mark as unreviewed' : 'Mark as reviewed'}
+                  </button>
+                  <DropdownMenu modal={false}>
+                    <DropdownMenuTrigger>More ▾</DropdownMenuTrigger>
+                    <DropdownMenuContent>
+                      {(
+                        [
+                          ['reviewed', 'Review status'],
+                          ['tags', 'Edit tags'],
+                          ['notes', 'Edit note'],
+                          ['user_flag', 'Follow-up flag'],
+                          ['exclusions', 'Exclusion'],
+                          ['delete', 'Delete'],
+                        ] as const
+                      ).map(([key, title]) => (
                         <DropdownMenuItem
-                          key={c.id}
-                          onSelect={() => {
-                            bulkSetCategoryByIds.mutate({ ids: [...selectedIds], categoryId: c.id })
-                            setSelectedIds(new Set())
-                          }}
+                          key={key}
+                          onSelect={() => setBatch({ rows: selectedTxns, initial: key })}
                         >
-                          {label}
+                          {title}
                         </DropdownMenuItem>
                       ))}
                     </DropdownMenuContent>
                   </DropdownMenu>
-                  <ToolbarButton
-                    label="Mark as reviewed"
-                    onClick={() => {
-                      setReviewed.mutate({ ids: [...selectedIds], reviewed: true })
-                      setSelectedIds(new Set())
-                    }}
-                  />
-                  <ToolbarButton
-                    label="Mark as unreviewed"
-                    onClick={() => {
-                      setReviewed.mutate({ ids: [...selectedIds], reviewed: false })
-                      setSelectedIds(new Set())
-                    }}
-                  />
                   <button
-                    type="button"
-                    onClick={() => setSelectedIds(new Set())}
-                    aria-label="Clear selection"
-                    className="ml-auto rounded p-1 text-muted-foreground transition-colors hover:text-foreground"
+                    onClick={() =>
+                      downloadCsv('selected-transactions.csv', transactionsToCsv(selectedTxns, accountsById))
+                    }
                   >
-                    <X aria-hidden="true" className="h-4 w-4" />
+                    Export CSV
+                  </button>
+                  <button className="ml-auto" aria-label="Clear selection" onClick={clearSelection}>
+                    <X size={16} />
                   </button>
                 </div>
               )}
 
               {searchTruncated && !activeLoading && !activeError && (
                 <p className="mt-3 rounded-lg bg-surface-container-low px-3 py-2 text-xs text-muted-foreground">
-                  Showing the first {SEARCH_LIMIT} matches — refine your search to narrow it, as filters apply only to the results shown.
+                  Showing the first {SEARCH_LIMIT} matches — refine your search to narrow it, as filters apply only
+                  to the results shown.
                 </p>
               )}
 
@@ -936,7 +1081,10 @@ export default function AllTransactionsPage() {
                 {activeLoading ? (
                   <p className="px-1 text-sm text-muted-foreground">{searching ? 'Searching…' : 'Loading…'}</p>
                 ) : activeError ? (
-                  <ErrorState onRetry={retryActive} error={searching ? textQuery.error : monthQuery.error} />
+                  <ErrorState
+                    onRetry={retryActive}
+                    error={searching ? textQuery.error : inRangeMode ? rangeQuery.error : monthQuery.error}
+                  />
                 ) : filtered.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-outline-variant p-8 text-center text-sm text-muted-foreground">
                     {searching
@@ -953,6 +1101,19 @@ export default function AllTransactionsPage() {
                     accountsById={accountsById}
                     onSelect={setSelected}
                     selectedIds={selectedIds}
+                    recurringKeys={recurringKeys}
+                    onColumnFilter={advanced.openColumn}
+                    renderEditor={(txn, field, display) => (
+                      <InlineEditor
+                        {...{ txn, field, display, categories }}
+                        transactions={activeTxns}
+                        accounts={accountsList}
+                        onDetails={setSelected}
+                        onEdit={editCell}
+                        onCreateCategory={createCategory}
+                        onTransfer={(txn, account) => setRoute({ txn, account })}
+                      />
+                    )}
                     onToggleSelect={toggleSelect}
                     onSetSelection={setSelectedIds}
                     onToggleReviewed={(t) => setReviewed.mutate({ ids: [t.id], reviewed: !t.reviewed })}
@@ -962,13 +1123,37 @@ export default function AllTransactionsPage() {
                     onSortChange={setSortKey}
                     renderTags={(t) => <TransactionTagControls txn={t} className="" />}
                     renderActions={(t) => (
-                      <RegisterMenu txn={t} prefs={prefs} save={saveReview}
-                        edit={() => setSelected(t)} rule={() => setRuleTxn(t)} />
+                      <RegisterMenu
+                        unlink={() => setRoute({ txn: t, account: null })}
+                        exclude={async (key, checked) => {
+                          try {
+                            await registerEdit([t.id], {
+                              [key === 'transactionPlan' ? 'exclude_from_totals' : 'exclude_from_reports']:
+                                checked,
+                            })
+                            if (!checked && prefs[key]?.includes(t.id))
+                              saveReview({ [key]: prefs[key]?.filter((id) => id !== t.id) })
+                            await qc.invalidateQueries({ queryKey: ['sb'] })
+                          } catch (e) {
+                            toast.error(e instanceof Error ? e.message : 'Could not change exclusion')
+                          }
+                        }}
+                        txn={t}
+                        prefs={prefs}
+                        save={saveReview}
+                        edit={() => setSelected(t)}
+                        rule={() => setRuleTxn(t)}
+                      />
                     )}
-                    localExclusions={(t) => [
-                      (prefs.transactionPlan?.includes(t.id) || prefs.plan.includes(t.account_id)) && 'Plan',
-                      (prefs.transactionReports?.includes(t.id) || prefs.reports.includes(t.account_id)) && 'Reports',
-                    ].filter(Boolean).join(' · ')}
+                    localExclusions={(t) =>
+                      [
+                        (prefs.transactionPlan?.includes(t.id) || prefs.plan.includes(t.account_id)) && 'Plan',
+                        (prefs.transactionReports?.includes(t.id) || prefs.reports.includes(t.account_id)) &&
+                          'Reports',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    }
                     attachmentCounts={attachmentCounts}
                     grouped={sortKey === 'date-desc' || sortKey === 'date-asc'}
                   />
@@ -1000,10 +1185,20 @@ export default function AllTransactionsPage() {
         </Tabs>
       </div>
 
-      <CreateTransactionDialog open={createOpen} onOpenChange={setCreateOpen} accounts={accountsList} categories={categories} />
+      <CreateTransactionDialog
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        accounts={accountsList}
+        categories={categories}
+      />
 
       {ruleTxn && (
-        <Dialog open onOpenChange={(open) => { if (!open) setRuleTxn(null) }}>
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setRuleTxn(null)
+          }}
+        >
           <DialogContent>
             <DialogTitle>Create a rule from this transaction</DialogTitle>
             <DialogDescription>Review the payee and category before saving this rule.</DialogDescription>
@@ -1011,9 +1206,60 @@ export default function AllTransactionsPage() {
           </DialogContent>
         </Dialog>
       )}
+      {route && <RouteDialog {...route} close={() => setRoute(null)} />}
+      {batch && (
+        <RegisterBatch
+          {...batch}
+          categories={categories}
+          close={() => setBatch(null)}
+          done={(patch) => {
+            const update: Partial<typeof prefs> = {}
+            const ids = new Set(batch.rows.map((t) => t.id))
+            if (patch.exclude_from_totals === false)
+              update.transactionPlan = prefs.transactionPlan?.filter((id) => !ids.has(id))
+            if (patch.exclude_from_reports === false)
+              update.transactionReports = prefs.transactionReports?.filter((id) => !ids.has(id))
+            if (Object.keys(update).length) saveReview(update)
+            clearSelection()
+            setBatch(null)
+          }}
+        />
+      )}
       <CategoryPickerDialog
+        key={selected?.id}
+        registerActions={
+          selected && (
+            <div className="mr-8 flex gap-3 text-sm font-medium text-primary">
+              <button
+                disabled={currentIndex <= 0}
+                className="disabled:opacity-40"
+                onClick={() => setSelected(filtered[currentIndex - 1])}
+              >
+                ← Previous
+              </button>
+              <button
+                disabled={currentIndex < 0 || currentIndex >= filtered.length - 1}
+                className="disabled:opacity-40"
+                onClick={() => setSelected(filtered[currentIndex + 1])}
+              >
+                Next →
+              </button>
+              {!selected.transfer_group_id && (
+                <button
+                  className="ml-auto text-destructive"
+                  onClick={() => {
+                    setBatch({ rows: [selected], initial: 'delete' })
+                    setSelected(null)
+                  }}
+                >
+                  Delete
+                </button>
+              )}
+            </div>
+          )
+        }
         onOtherSide={setSelected}
-        txn={selected}
+        txn={filtered[currentIndex] ?? selected}
         open={selected != null}
         onOpenChange={(o) => !o && setSelected(null)}
         onPick={(cid) => {

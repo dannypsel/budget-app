@@ -1,11 +1,7 @@
 import { Link } from 'react-router-dom'
 import { CalendarPlus, Link2, Pencil, Repeat, WandSparkles } from 'lucide-react'
 import { Action, ReviewMenu } from '@/components/ReviewMenu'
-import {
-  DropdownMenuCheckboxItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-} from '@/components/ui/dropdown-menu'
+import { DropdownMenuCheckboxItem, DropdownMenuLabel, DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
 import { displayName, isTransfer, type Transaction } from '@/types/domain'
 import { planIncome, planTransfer } from '@/lib/planLedger'
 import type { Prefs } from '@/lib/reviewPrefs'
@@ -15,11 +11,13 @@ type Props = {
   txn: Transaction
   edit: () => void
   rule: () => void
+  unlink?: () => void
+  exclude?: (key: Exclusion, checked: boolean) => void
   prefs: Prefs
   save: (patch: Partial<Prefs>) => void
 }
 
-export function RegisterMenu({ txn, edit, rule, prefs, save }: Props) {
+export function RegisterMenu({ txn, edit, rule, unlink, exclude, prefs, save }: Props) {
   const transfer = isTransfer(txn)
   const eligible =
     !txn.hidden &&
@@ -30,6 +28,7 @@ export function RegisterMenu({ txn, edit, rule, prefs, save }: Props) {
     (txn.amount > 0 || planIncome(txn))
   const canCreateRule = !!txn.category_id && !transfer
   function set(key: Exclusion, checked: boolean) {
+    if (exclude) return exclude(key, checked)
     const values = prefs[key] ?? []
     save({ [key]: checked ? [...values, txn.id] : values.filter((id) => id !== txn.id) })
   }
@@ -50,6 +49,7 @@ export function RegisterMenu({ txn, edit, rule, prefs, save }: Props) {
         <Pencil size={16} className="mr-2" />
         Edit transaction
       </Action>
+      {transfer && unlink && <Action onSelect={unlink}>Unlink transaction</Action>}
       <Action disabled={!canCreateRule} onSelect={rule}>
         <WandSparkles size={16} className="mr-2" />
         Create a rule from this transaction
@@ -66,8 +66,12 @@ export function RegisterMenu({ txn, edit, rule, prefs, save }: Props) {
         return (
           <DropdownMenuCheckboxItem
             key={key}
-            checked={accountExcluded || !!prefs[key]?.includes(txn.id)}
-            disabled={accountExcluded}
+            checked={
+              accountExcluded ||
+              !!prefs[key]?.includes(txn.id) ||
+              (!!exclude && (transfer || txn.hidden || !!(i ? txn.exclude_from_reports : txn.exclude_from_totals)))
+            }
+            disabled={accountExcluded || (!!exclude && (transfer || txn.hidden))}
             onSelect={(e) => e.preventDefault()}
             onCheckedChange={(value) => set(key, !!value)}
           >
@@ -77,7 +81,7 @@ export function RegisterMenu({ txn, edit, rule, prefs, save }: Props) {
         )
       })}
       <p className="px-2 py-1 text-xs text-muted-foreground">
-        Applies on this device. Other filters still apply.
+        {exclude ? 'Account exclusions still apply.' : 'Applies on this device. Other filters still apply.'}
       </p>
       <DropdownMenuSeparator />
       {!eligible ? (
@@ -87,9 +91,7 @@ export function RegisterMenu({ txn, edit, rule, prefs, save }: Props) {
       ) : (
         <>
           {txn.pending ? (
-            <p className="px-2 py-1 text-xs text-muted-foreground">
-              New reminders require a posted transaction.
-            </p>
+            <p className="px-2 py-1 text-xs text-muted-foreground">New reminders require a posted transaction.</p>
           ) : (
             <>
               <Action asChild>

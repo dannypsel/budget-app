@@ -1,6 +1,6 @@
 import { rulesAt, type TargetRule } from './expenseTargets'
 import { daysBetween, parseLocalDate, toISODate } from './dates'
-import { isTransferCategory, type Category, type Transaction, type Budget } from '@/types/domain'
+import { isTransferCategory, planAmount, type Category, type Transaction, type Budget } from '@/types/domain'
 
 export type Series = {
   id: string
@@ -159,7 +159,8 @@ export function planIncome(t: Transaction) {
   return !planTransfer(t) && !t.is_reimbursement && t.amount < 0 && t.categories?.kind !== 'spend'
 }
 function spendCents(t: Transaction) {
-  return t.is_reimbursement ? -Math.abs(cents(t.amount)) : cents(t.amount)
+  const value = cents(planAmount(t))
+  return t.is_reimbursement ? -Math.abs(value) : value
 }
 // Change future reminders by splitting a series at the selected date. Never
 // discard matched entries or leave old transaction IDs reserved invisibly.
@@ -236,7 +237,7 @@ export function summarize(
   const tx = candidates.filter((t) => !choices.has(t.id))
   const incomeTx = tx.filter(planIncome)
   const spendTx = tx.filter((t) => !planIncome(t))
-  let income = incomeTx.reduce((sum, t) => sum - cents(t.amount), 0)
+  let income = incomeTx.reduce((sum, t) => sum - spendCents(t), 0)
   const spend = spendTx.reduce((sum, t) => sum + spendCents(t), 0)
   const targets = new Map(budgets.map((b) => [b.category, cents(b.target)]))
   const rules = rulesAt(plan, start)
@@ -258,7 +259,7 @@ export function summarize(
   }
   for (const t of spendTx) {
     if (t.transaction_splits?.length)
-      for (const part of t.transaction_splits)
+      for (const part of t.transaction_splits.filter(s => !s.exclude_from_totals))
         allocate(
           part.categories?.name ?? '',
           t.is_reimbursement ? -Math.abs(cents(part.amount)) : cents(part.amount),

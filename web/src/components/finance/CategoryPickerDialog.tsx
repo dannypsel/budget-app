@@ -11,7 +11,7 @@ import { CategoryIcon } from './CategoryIcon'
 import { useAccountsWithBalance, useCategories, useSetExcludeFromReports, useSetExcludeFromTotals, useSetHidden, useSetReimbursement, useTransferGroupLegs, useUnlinkTransfer, useUpsertCategory } from '@/data/hooks'
 import { toast } from 'sonner'
 import { TAG_PALETTE } from '@/lib/tagColors'
-import { displayName, excludedFromReports, isForeignCurrency, isReimbursement, isTransfer, merchantLocation, type Transaction, type UUID } from '@/types/domain'
+import { hasSplits, displayName, excludedFromReports, isForeignCurrency, isReimbursement, isTransfer, merchantLocation, type Transaction, type UUID } from '@/types/domain'
 import { formatAmount, formatCurrency } from '@/lib/money'
 import { formatShortDate } from '@/lib/dates'
 import { referenceFor, transferAccount, transferLabel } from '@/lib/transferRoute'
@@ -26,7 +26,9 @@ export function CategoryPickerDialog({
   onPick,
   onToggleHidden,
   onOtherSide,
+  registerActions,
 }: {
+  registerActions?: React.ReactNode
   txn: Transaction | null
   open: boolean
   onOpenChange: (o: boolean) => void
@@ -65,7 +67,8 @@ export function CategoryPickerDialog({
   // A reimbursement is an incoming credit (amount < 0) that offsets a category's spend.
   // The toggle is only meaningful for credits; picking a category while it's on marks
   // the txn as a reimbursement for that category instead of a normal categorization.
-  const isCredit = txn != null && txn.amount < 0
+  const split = !!txn && hasSplits(txn)
+  const isCredit = txn != null && txn.amount < 0 && !split
   const [reimbursing, setReimbursing] = useState(() => (txn ? isReimbursement(txn) : false))
   // Re-seed the toggle from the txn whenever a different one is shown (the dialog is a
   // single reused instance). React's recommended render-phase "reset on prop change".
@@ -83,6 +86,7 @@ export function CategoryPickerDialog({
   /** Route a category choice: in reimbursement mode mark the contra-expense (needs a
    *  real category); otherwise the normal categorize path. */
   function commitCategory(categoryId: UUID | null) {
+    if (split) return
     if (reimbursing && txn) {
       if (!categoryId) return // a reimbursement must offset a category — ignore "None"
       setReimbursement.mutate({ transactionId: txn.id, isReimbursement: true, categoryId })
@@ -128,6 +132,7 @@ export function CategoryPickerDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[90vh] max-w-md overflow-y-auto">
 
+        {registerActions}
         {txn && isTransfer(txn) ? (
           // Transfer detail and optional opposite leg.
           <>
@@ -211,7 +216,7 @@ export function CategoryPickerDialog({
           // ── Normal categorize view ───────────────────────────────────────────
           <>
             <DialogHeader>
-              <DialogTitle>Categorize</DialogTitle>
+              <DialogTitle>{split ? 'Split transaction' : 'Categorize'}</DialogTitle>
             </DialogHeader>
             {txn && (
               <div className="mb-2 rounded-lg bg-surface-container-low px-3 py-2 text-sm">
@@ -288,6 +293,7 @@ export function CategoryPickerDialog({
                 />
               </>
             )}
+            {!split && <>
             {/* Simplifi-style tree: each top-level category with its subcategories. */}
             <input
               value={catQuery}
@@ -392,6 +398,7 @@ export function CategoryPickerDialog({
                 </button>
               </div>
             )}
+            </>}
             {txn && <TransactionDetails txn={txn} />}
           </>
         )}

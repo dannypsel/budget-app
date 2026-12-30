@@ -34,7 +34,7 @@ export async function withTransferPeers(rows: Transaction[]): Promise<Transactio
   return attachPeers(rows,legs)
 }
 
-const SELECT = '*, categories(*), transaction_tags(tag_id, tags(*))'
+const SELECT = '*, categories(*), transaction_tags(tag_id, tags(*)), transaction_splits(*, categories(*))'
 
 // Amounts are numeric(·,2); half a cent tolerates any rounding drift while still requiring
 // the two legs to be the same value. Mirrors sync-service/transfers.py EPS/WINDOW_DAYS.

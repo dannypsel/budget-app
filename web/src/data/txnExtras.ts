@@ -1,3 +1,4 @@
+import { registerEdit } from './register'
 // Simplifi transaction extras: color flag + note, memo (notes), user tags,
 // split editor writes, and file attachments (private "attachments" bucket,
 // objects under <user id>/<txn id>/…; RLS + storage policies scope both to
@@ -56,6 +57,10 @@ export async function removeTxnTag(txnId: UUID, tagId: UUID): Promise<void> {
 }
 
 export interface SplitInput {
+  notes?: string | null
+  tag_names?: string[]
+  exclude_from_totals?: boolean
+  exclude_from_reports?: boolean
   category_id: UUID
   amount: number
 }
@@ -70,13 +75,7 @@ export async function replaceSplits(txnId: UUID, txnAmount: number, splits: Spli
   if (splits.length > 0 && splitRemainder(txnAmount, splits) !== 0) {
     throw new Error('Split amounts must add up to the transaction amount')
   }
-  const { error: delError } = await supabase.from('transaction_splits').delete().eq('transaction_id', txnId)
-  if (delError) throw delError
-  if (splits.length === 0) return
-  const { error } = await supabase
-    .from('transaction_splits')
-    .insert(splits.map((s) => ({ transaction_id: txnId, category_id: s.category_id, amount: s.amount })))
-  if (error) throw error
+  await registerEdit([txnId], { splits })
 }
 
 // ── attachments ──────────────────────────────────────────────────────────
