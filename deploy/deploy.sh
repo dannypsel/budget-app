@@ -87,7 +87,7 @@ step "1/7 — building backend image (linux/arm64)"
 # architecture chosen for the Lambda function in SETUP.md step 2.
 aws ecr get-login-password --region "$AWS_REGION" \
   | docker login --username AWS --password-stdin "${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com" >/dev/null
-docker buildx build --platform linux/arm64 \
+docker buildx build --platform linux/arm64 --provenance=false \
   -t "$ECR_URI:$SHA" -t "$ECR_URI:latest" \
   --push "$BACKEND_DIR"
 
