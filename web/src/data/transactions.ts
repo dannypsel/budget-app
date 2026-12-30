@@ -7,7 +7,7 @@ import { fetchCategories, fetchRules } from './categories'
 import { logCategorize, logHide } from './activity'
 import { resolveCategorization } from '@/lib/categorySuggester'
 import type { Category, Transaction, UUID } from '@/types/domain'
-import { hasSplits, merchantKey } from '@/types/domain'
+import { hasSplits, isTransferCategory, merchantKey } from '@/types/domain'
 
 const SELECT =
   '*, categories(*), transaction_tags(tag_id, tags(*)), transaction_splits(*, categories(*))'
@@ -240,16 +240,46 @@ export async function setReviewed(ids: UUID[], reviewed: boolean): Promise<void>
   }
 }
 
+// Explicit category picks override bank transfer detection. Only reset the
+// totals switch when the old category or link itself supplied the exclusion.
+function categoryChange(t: Transaction, categoryId: UUID) {
+  const wasTransfer = /^(transfers?|credit card payments?)$/i.test(t.categories?.name.trim() ?? '')
+  if (t.transfer_group_id) throw new Error('Unlink the transfer first to protect both sides.')
+  if (wasTransfer) {
+    return { category_id: categoryId, transfer_opt_out: true, exclude_from_totals: t.hidden }
+  }
+  if (isTransferCategory(t)) return { category_id: categoryId, transfer_opt_out: true }
+  return { category_id: categoryId }
+}
+
 /** Set one category on many rows by id (bulk bar action). No merchant-memory
  *  learning — bulk application isn't a per-merchant teaching signal. */
 export async function bulkSetCategoryByIds(ids: UUID[], categoryId: UUID | null): Promise<void> {
   const CHUNK = 500
   for (let i = 0; i < ids.length; i += CHUNK) {
-    const { error } = await supabase
+    const batch = ids.slice(i, i + CHUNK)
+    if (!categoryId) {
+      const { error } = await supabase.from('transactions').update({ category_id: null }).in('id', batch)
+      if (error) throw error
+      continue
+    }
+    const { data, error } = await supabase
       .from('transactions')
-      .update({ category_id: categoryId })
-      .in('id', ids.slice(i, i + CHUNK))
+      .select('id, hidden, transfer_group_id, plaid_category, categories(name)')
+      .in('id', batch)
     if (error) throw error
+    const patches = new Map<string, { patch: Partial<Transaction>; ids: UUID[] }>()
+    for (const row of data as unknown as Transaction[]) {
+      const patch = categoryChange(row, categoryId)
+      const key = JSON.stringify(patch)
+      const entry = patches.get(key) ?? { patch, ids: [] as UUID[] }
+      entry.ids.push(row.id)
+      patches.set(key, entry)
+    }
+    for (const entry of patches.values()) {
+      const result = await supabase.from('transactions').update(entry.patch).in('id', entry.ids)
+      if (result.error) throw result.error
+    }
   }
 }
 
@@ -333,7 +363,13 @@ export async function setCategory(
 ): Promise<void> {
   const before = txn.category_id
   if (txn.hidden) await setHidden(txn, false, { log: false }) // implicit unhide isn't its own entry
-  await updateCategory(txn.id, categoryId)
+  if (categoryId) {
+    const patch = categoryChange({ ...txn, hidden: false }, categoryId)
+    const { error } = await supabase.from('transactions').update(patch).eq('id', txn.id)
+    if (error) throw error
+  } else {
+    await updateCategory(txn.id, null)
+  }
   // Teach merchant memory, capturing what it mapped to *before* so Undo can restore
   // (or forget) the learning this categorization caused.
   const key = merchantKey(txn)

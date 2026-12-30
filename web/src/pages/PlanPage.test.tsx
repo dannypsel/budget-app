@@ -4,6 +4,11 @@ vi.mock('@/lib/documents', async (original) => ({
   ...await original<typeof import('@/lib/documents')>(),
   useDocuments: () => testDocuments,
 }))
+vi.mock('@/components/finance/TransactionDialogProvider', () => ({
+  TransactionDialogProvider: ({children}: {children: React.ReactNode}) => children,
+}))
+const openTxn = vi.fn()
+vi.mock('@/components/finance/transactionDialog', () => ({useOpenTransaction: () => openTxn}))
 let testDocuments: Documents
 import userEvent from '@testing-library/user-event'
 import { render, screen, fireEvent } from '@testing-library/react'
@@ -49,10 +54,18 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals()
 })
-it('suggests posted targets without reserving funds until the user opts in', () => {
+function addGroceries() {
+  fireEvent.click(screen.getByText('＋ Expense'))
+  fireEvent.change(screen.getByLabelText('Person or category'), { target: { value: 'Groceries' } })
+  fireEvent.change(screen.getByLabelText('Monthly target'), { target: { value: '40' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Set target' }))
+}
+it('hides suggestions and keeps manual targets behind Add expense', () => {
   open('planned')
   expect(testDocuments.getItem(storage)).toBeNull()
-  fireEvent.click(screen.getByText('Use target'))
+  expect(screen.queryByText(/Suggested targets|Use target/)).toBeNull()
+  expect(screen.queryByLabelText('Monthly target')).toBeNull()
+  addGroceries()
   expect(screen.getByRole('button', { name: 'Expense options for Groceries' })).toBeEnabled()
   expect(Object.values(JSON.parse(testDocuments.getItem(storage)!).months)).toMatchObject([
     { people: { Groceries: 4000 } },
@@ -87,7 +100,7 @@ it.each(['cash', 'goals', 'payroll'])('does not expose dormant views via %s', (v
 it('releases a saved target, restores it and confirms a single-month deletion', async () => {
   const user = userEvent.setup()
   open('planned')
-  await user.click(screen.getByText('Use target'))
+  addGroceries()
   const menu = () =>
     user.click(screen.getByRole('button', { name: 'Expense options for Groceries' }))
   await menu()
@@ -109,6 +122,7 @@ it('releases a saved target, restores it and confirms a single-month deletion', 
 it('substitutes a signed rollover adjustment for deletion and prevents releasing rollover', async () => {
   const user = userEvent.setup()
   open('planned')
+  addGroceries()
   const menu = () =>
     user.click(screen.getByRole('button', { name: 'Expense options for Groceries' }))
   await menu()
@@ -194,15 +208,23 @@ it('opens the register one-time handoff with the original amount and account', a
   expect(screen.getByLabelText('Amount')).toHaveValue(40)
 })
 
-it('keeps excess spending out of the planned total and shows it in Other Spend', async () => {
+it('separates excess from other spending and opens the underlying target', async () => {
   const user = userEvent.setup()
   open('planned')
-  await user.click(screen.getByText('Use target'))
+  addGroceries()
   await user.click(screen.getByRole('button', { name: 'Expense options for Groceries' }))
   await user.click(screen.getByText("Edit this month's expense"))
   fireEvent.change(screen.getByLabelText('Target amount this month'), {target:{value:'25'}})
   await user.click(screen.getByText('Update'))
   expect(screen.getByRole('heading', {name:/Planned Spend.*25/})).toBeInTheDocument()
-  await user.click(screen.getByRole('button', {name:/Other Spend.*15/}))
-  expect(screen.getByText(/Groceries · over target/)).toBeInTheDocument()
+  expect(screen.getByRole('button', {name:/Other Spend.*0.00/})).toBeInTheDocument()
+  await user.click(screen.getByRole('button', {name:/Overspending.*15/}))
+  await user.click(screen.getByRole('button', {name:/Groceries.*15.00 over/}))
+  expect(screen.getByText('160%')).toBeInTheDocument()
+  await user.click(screen.getByRole('button', {name:/Unknown.*Groceries/}))
+  expect(openTxn).toHaveBeenCalledWith(expect.objectContaining({id:'purchase'}))
+  await user.click(screen.getByText('Back to Overspending'))
+  await user.click(screen.getByRole('button', {name:/Planned Spend/}))
+  await user.click(screen.getByRole('button', {name:'View spending for Groceries'}))
+  expect(screen.getByText('Back to Planned Spend')).toBeInTheDocument()
 })

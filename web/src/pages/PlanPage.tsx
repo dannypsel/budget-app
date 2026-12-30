@@ -1,3 +1,7 @@
+import { PlanExpenseDetail } from '@/components/PlanExpenseDetail'
+import { TransactionDialogProvider } from '@/components/finance/TransactionDialogProvider'
+import { useOpenTransaction } from '@/components/finance/transactionDialog'
+import { ChevronRight } from 'lucide-react'
 import { useDocuments } from '@/lib/documents'
 import { RecordReminder } from '@/components/RecordReminder'
 import { PlanImportDialog } from '@/components/PlanImportDialog'
@@ -29,7 +33,6 @@ import {
   replaceSeries,
   cents,
   calendarCells,
-  targetIdeas,
   summarize,
   type Ledger,
   type Series,
@@ -64,7 +67,7 @@ function amount(label: string, name: string, required = true, min = 0.01, initia
 
 export default function PlanPage() {
   const { user } = useAuth()
-  return user ? <Plan key={user.id} storage="plan" /> : null
+  return user ? <TransactionDialogProvider><Plan key={user.id} storage="plan" /></TransactionDialogProvider> : null
 }
 function Plan({ storage }: { storage: string }) {
   const docs = useDocuments()
@@ -79,7 +82,20 @@ function Plan({ storage }: { storage: string }) {
   const [params, setParams] = useSearchParams()
   const view = params.get('view') ?? 'income'
   const tab = view === 'calendar' || view === 'deposits' ? 'Bills & income' : 'Overview'
-  const show = (view: string) => setParams({ view })
+  const openTransaction = useOpenTransaction()!
+  const show = (view: string) => setParams({ view, month })
+  const expand = (name: string) => setParams({ view, month, expense: name })
+  const rowHit = 'relative hover:border-violet-400 hover:bg-muted/40 [&_button[aria-haspopup]]:relative [&_button[aria-haspopup]]:z-10'
+  function hit(label: string, open: () => void) {
+    return <button type="button" aria-label={label} onClick={open}
+      className="absolute inset-0 z-[1] cursor-pointer rounded-[inherit] focus-visible:ring-2 focus-visible:ring-primary" />
+  }
+  function openReminder(e: Event) {
+    const linked = t.data?.find(x => x.id === (e.link || e.second))
+    if (linked) openTransaction(linked)
+    else if (e.link || e.second) toast.info('The linked transaction is outside this month.')
+    else setAction({ event: e, mode: 'occurrence' })
+  }
   const [draft, setDraft] = useState<Partial<Series> | null>(null)
   const [action, setAction] = useState<{
     event: Event
@@ -87,6 +103,7 @@ function Plan({ storage }: { storage: string }) {
   } | null>(null)
   const [record, setRecord] = useState<Event | null>(null)
   const [origin, setOrigin] = useState<Transaction | null>(null)
+  const [addingExpense, setAddingExpense] = useState(false)
   const [importing, setImporting] = useState(false)
   const [sort, setSort] = useState<'Name' | 'Amount' | 'Default'>('Name')
   const [cards, setCards] = useState(false)
@@ -108,7 +125,6 @@ function Plan({ storage }: { storage: string }) {
   const a = useAccountsWithBalance(),
     t = useTransactionsMonthAll(date),
     b = useMonthBudgets(start),
-    previous = useTransactionsMonthAll(parseLocalDate(prev)),
     cats = useCategories()
   const from = historyStart(data, start)
   const history = useTransactionsRange(
@@ -223,26 +239,19 @@ function Plan({ storage }: { storage: string }) {
     )
   }
 
-  const ideas = targetIdeas(
-    (previous.data ?? []).filter(
-      (t) => visible(t.account_id) && !combined.months[prev]?.excludedRows?.includes(t.id),
-    ),
-    [...totals.rows.map((r) => r.name), ...(pref.skip ?? [])],
-    cats.data,
-  )
-  const spending = new Map(targetIdeas(totals.spendTx, []).map((r) => [r.name, r.target]))
-  // Spending above a category limit belongs in Other Spend. Carry was funded earlier.
+  // Excess is shown separately. Carry was funded earlier.
   const planned = totals.rows.reduce(
     (sum, r) => sum + Math.min(r.posted, r.target) + r.reserve - r.rollover, 0,
   )
   const sections = [
     { label: 'Income', id: 'income', value: totals.income, color: '#79ca91' },
-    { label: 'Bills', id: 'bills', value: -totals.outstanding, color: '#8170ef' },
+    { label: 'Bills', id: 'bills', value: -totals.bills, color: '#8170ef' },
     { label: 'Planned Spend', id: 'planned', value: -planned, color: '#76c9dc' },
+    { label: 'Overspending', id: 'over', value: -totals.overspending, color: '#ea7659' },
     {
       label: 'Other Spend',
       id: 'other',
-      value: planned + totals.broughtForward - totals.reserved - totals.spend,
+      value: -totals.other,
       color: '#d571e6',
     },
   ]
@@ -261,10 +270,18 @@ function Plan({ storage }: { storage: string }) {
     )
     .join(',')
   const selected = sections.find((x) => x.id === view) ?? sections[0]
+  const detail = totals.rows.find(r => r.name === params.get('expense'))
+  const over = totals.rows.filter(r => r.posted > r.target)
+    .sort((a,b) => (b.posted - b.target) - (a.posted - a.target))
   const posted =
     selected.id === 'income'
-      ? totals.incomeTx
-      : totals.spendTx.filter((t) => !totals.rows.some((r) => r.name === t.categories?.name))
+      ? totals.incomeTx.map(transaction => ({
+          transaction, category: transaction.categories?.name, amount: cents(transaction.amount),
+        }))
+      : totals.otherEntries
+  const matchedBills = new Map<string, number>()
+  for (const { transaction, amount } of totals.paidBills)
+    matchedBills.set(transaction.id, (matchedBills.get(transaction.id) ?? 0) + amount)
   const incomeOnly = view === 'deposits'
   const activeFilter = incomeOnly ? 'Payroll' : filter
   const covered = new Set(events.flatMap((e) => [e.link, e.second]))
@@ -576,6 +593,29 @@ function Plan({ storage }: { storage: string }) {
         </button>
         {tab !== 'Overview' && monthPicker}
       </div>
+      <Dialog open={addingExpense} onOpenChange={setAddingExpense}>
+        <DialogContent>
+          <DialogTitle>Add expense</DialogTitle>
+          <DialogDescription>Set a spending target for {date.toLocaleString('en-US', { month: 'long', year: 'numeric' })}.</DialogDescription>
+          <form className="grid gap-4" onSubmit={(e) => {
+            e.preventDefault()
+            const f = new FormData(e.currentTarget)
+            const name = String(f.get('name')).trim()
+            if (name && applyTarget(name, { kind: 'month', amount: cents(Number(f.get('target'))) }))
+              setAddingExpense(false)
+          }}>
+            <label>
+              Person or category
+              <input className={control} required name="name" list="plan-categories" pattern=".*\S.*" />
+              <datalist id="plan-categories">
+                {categoryNames.map(name => <option key={name} value={name} />)}
+              </datalist>
+            </label>
+            {amount('Monthly target', 'target', true, 0)}
+            <Button type="submit">Set target</Button>
+          </form>
+        </DialogContent>
+      </Dialog>
       {importing && (
         <PlanImportDialog
           plan={plan}
@@ -625,6 +665,20 @@ function Plan({ storage }: { storage: string }) {
             </div>
           </aside>
           <section className="grid min-w-0 content-start gap-5 p-4 xl:p-6">
+            {detail ? <PlanExpenseDetail
+              key={detail.name + month}
+              row={detail} start={start} tree={cats.data} plan={combined}
+              hidden={x => !visible(x.account_id) || registerHidden.includes(x.id)}
+              back={() => show(selected.id)} backLabel={selected.label} open={openTransaction}
+              menu={<ExpenseMenu
+                category={detail.name} categories={categoryNames} amount={detail.base}
+                rule={detail.rule} rollover={detail.rollover} spent={detail.posted}
+                remaining={detail.remaining} autoReleased={detail.autoReleased}
+                released={detail.autoReleased || pref.release?.includes(detail.name)}
+                apply={edit => applyTarget(detail.name, edit)}
+              />}
+            /> : <>
+
             <div className={row + ' border-b pb-4'}>
               <h2 className="text-lg font-semibold">
                 {selected.label} {money(selected.value)}
@@ -632,12 +686,12 @@ function Plan({ storage }: { storage: string }) {
               {selected.id === 'planned' ? (
                 <button
                   className={primary}
-                  onClick={() => document.getElementById('plan-target')?.focus()}
+                  onClick={() => setAddingExpense(true)}
                 >
                   ＋ Expense
                 </button>
               ) : (
-                selected.id !== 'other' && (
+                selected.id !== 'other' && selected.id !== 'over' && (
                   <button
                     className={primary}
                     onClick={() =>
@@ -686,7 +740,7 @@ function Plan({ storage }: { storage: string }) {
                     actions={[
                       {
                         label: 'Add expense',
-                        run: () => document.getElementById('plan-target')?.focus(),
+                        run: () => setAddingExpense(true),
                       },
                       {
                         label: 'Release all unspent funds',
@@ -717,18 +771,47 @@ function Plan({ storage }: { storage: string }) {
                 )}
               </div>
             )}
-            {selected.id === 'bills' ? (
+            {selected.id === 'over' ? (
+              <div className="grid gap-3">
+                <p className={hint}>Amounts above your planned targets are deducted once from the money left this month.</p>
+                {over.map(r => (
+                  <button key={r.name} onClick={() => expand(r.name)}
+                    className="group flex items-center gap-2 rounded-xl border p-4 text-left hover:border-violet-400 hover:bg-muted/40">
+                    <span className="grid min-w-0 flex-1 gap-1">
+                      <strong>{r.rule?.nickname || r.name}</strong>
+                      <span className={hint}>{money(r.posted)} of {money(r.target)}</span>
+                    </span>
+                    <span className="font-semibold tabular-nums text-red-600 dark:text-red-400">{money(r.posted - r.target)} over</span>
+                    <ChevronRight size={16} className="text-muted-foreground"/>
+                  </button>
+                ))}
+                {!over.length && <p>No planned categories are over target this month.</p>}
+              </div>
+            ) : selected.id === 'bills' ? (
               <>
-                <p>Unmatched commitments. Matched purchases count in your spend.</p>
+                <p>Includes scheduled bills and bank payments. Matched bills count once.</p>
+                {totals.paidBills.filter(({ transaction }) => !events.some(e =>
+                  e.kind === 'Bill' && !e.skip && e.link === transaction.id
+                )).map(({ transaction: t, amount, category }, index) => (
+                  <div key={t.id + ':' + index} className={row + ' rounded-lg border p-3 ' + rowHit}>
+                    {hit('Open ' + displayName(t), () => openTransaction(t))}
+                    <span>{formatShortDate(t.effective_date)} · {displayName(t)} · {category}</span>
+                    <span>{money(amount)} · {t.pending ? 'Pending' : 'Paid'}</span>
+                    {bankMenu(t)}
+                  </div>
+                ))}
                 {events
                   .filter((e) => e.kind !== 'Payroll' && !e.skip)
                   .map((e) => (
-                    <div key={e.key} className={row}>
+                    <div key={e.key} className={row + ' rounded-lg border p-3 ' + rowHit}>
+                      {hit('Open ' + e.name, () => openReminder(e))}
                       <span>
                         {formatShortDate(e.date)} · {e.name}
                       </span>
                       <span>
-                        {money(e.net)} {e.excluded ? ' · Excluded' : e.link ? ' · Matched' : ''}
+                        {money(e.kind === 'Bill' && e.link && !e.excluded
+                          ? matchedBills.get(e.link) ?? e.net
+                          : e.net)} {e.excluded ? ' · Excluded' : e.link ? ' · Matched' : ''}
                       </span>
                       {reminderMenu(e)}
                     </div>
@@ -741,24 +824,19 @@ function Plan({ storage }: { storage: string }) {
               selected.id !== 'planned' && (
                 <div className="grid gap-2 rounded-xl bg-sky-50/70 p-4 dark:bg-muted">
                   <h3 className="mb-2 text-base">Included this month</h3>
-                  {selected.id === 'other' && totals.rows.filter(r => r.posted > r.target).map(r => (
-                    <div key={r.name} className={row}>
-                      <span>{r.rule?.nickname || r.name} · over target</span>
-                      <b>{money(r.target - r.posted)}</b>
-                    </div>
-                  ))}
-                  {posted.map((t) => (
+                  {posted.map(({ transaction: t, amount, category }, index) => (
                     <div
-                      key={t.id}
-                      className="grid items-center gap-2 rounded-lg border bg-card p-4 sm:grid-cols-[2fr_1fr_1fr_1fr_auto]"
+                      key={t.id + ':' + index}
+                      className={'grid items-center gap-2 rounded-lg border bg-card p-4 sm:grid-cols-[2fr_1fr_1fr_1fr_auto] ' + rowHit}
                     >
+                      {hit('Open ' + displayName(t), () => openTransaction(t))}
                       <strong className="truncate">{displayName(t)}</strong>
                       <span>{formatShortDate(t.effective_date)}</span>
                       <span className="truncate text-muted-foreground">
-                        {t.categories?.name ?? 'Uncategorized'}
+                        {category || 'Uncategorized'}
                       </span>
-                      <b className={t.amount < 0 ? 'text-right text-emerald-600' : 'text-right'}>
-                        {money(cents(-t.amount))}
+                      <b className={amount < 0 ? 'text-right text-emerald-600' : 'text-right'}>
+                        {money(-amount)}
                       </b>
                       {bankMenu(t)}
                     </div>
@@ -767,7 +845,8 @@ function Plan({ storage }: { storage: string }) {
                     events
                       .filter((e) => e.kind === 'Payroll' && !e.skip && !e.link)
                       .map((e) => (
-                        <div className={row + ' rounded-lg border bg-card p-4'} key={e.key}>
+                        <div className={row + ' rounded-lg border bg-card p-4 ' + rowHit} key={e.key}>
+                          {hit('Open ' + e.name, () => openReminder(e))}
                           {e.name} · {formatShortDate(e.date)} · Scheduled{' '}
                           <strong>
                             {money(e.net)} {e.excluded ? ' · Excluded' : ''}
@@ -787,7 +866,8 @@ function Plan({ storage }: { storage: string }) {
                     {totals.excluded
                       .filter((t) => planIncome(t) === (selected.id === 'income'))
                       .map((t) => (
-                        <div key={t.id} className={row + ' border-b py-2'}>
+                        <div key={t.id} className={row + ' border-b py-2 ' + rowHit}>
+                          {hit('Open ' + displayName(t), () => openTransaction(t))}
                           <span>
                             {displayName(t)} · {formatShortDate(t.effective_date)}
                           </span>
@@ -847,9 +927,11 @@ function Plan({ storage }: { storage: string }) {
                 {selected.id === 'income' && <h3 className="font-semibold">Planned spending</h3>}
                 <div className={cards ? 'grid gap-3 md:grid-cols-2' : 'grid gap-3'}>
                   {sorted(totals.rows, (r) => r.target).map((r) => {
+                    const count = new Set(r.entries.map(e => e.transaction.id)).size
                     const released = r.autoReleased || pref.release?.includes(r.name)
                     return (
-                      <div key={r.name} className="min-w-0 rounded-xl border p-3 sm:p-4 [container-type:inline-size]">
+                      <div key={r.name} className={'min-w-0 rounded-xl border p-3 sm:p-4 [container-type:inline-size] ' + rowHit}>
+                        {hit('View spending for ' + (r.rule?.nickname || r.name), () => expand(r.name))}
                         <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-1">
                           <ExpenseMenu
                             summary={money(r.actual) + ' of ' + money(r.target)}
@@ -896,86 +978,18 @@ function Plan({ storage }: { storage: string }) {
                             </div>
                           )}
                           {released && <span>Released</span>}
+                          <span className="ml-auto inline-flex items-center gap-1 text-xs text-primary">
+                            {count} {count === 1 ? 'transaction' : 'transactions'} <ChevronRight size={14}/>
+                          </span>
                         </div>
                       </div>
                     )
                   })}
                 </div>
-                {selected.id === 'planned' && ideas.length > 0 && (
-                  <>
-                    <h3>Suggested targets · last month’s posted spending</h3>
-                    <div className={cards ? 'grid gap-3 md:grid-cols-2' : 'grid gap-3'}>
-                      {sorted(ideas, (i) => i.target).map((i) => {
-                        const actual = spending.get(i.name) ?? 0
-                        return (
-                          <div
-                            key={i.name}
-                            className={
-                              'grid items-center gap-3 rounded-xl border p-4 ' +
-                              (!cards ? 'sm:grid-cols-[1fr_2fr_auto_auto]' : '')
-                            }
-                          >
-                            <strong>{i.name}</strong>
-                            <div>
-                              <div className={row + ' text-xs'}>
-                                <span>Spent {money(actual)}</span>
-                                <span>Prior {money(i.target)}</span>
-                              </div>
-                              <div className="mt-1 h-5 rounded-md bg-cyan-100">
-                                <div
-                                  className="h-full rounded-md"
-                                  style={{
-                                    background: actual > i.target ? '#ef7966' : '#79bfce',
-                                    width: Math.min(100, (actual * 100) / i.target) + '%',
-                                  }}
-                                />
-                              </div>
-                            </div>
-                            <Button
-                              variant="outline"
-                              onClick={() =>
-                                applyTarget(i.name, { kind: 'month', amount: i.target })
-                              }
-                            >
-                              Use target
-                            </Button>
-                            <ExpenseMenu
-                              suggested
-                              category={i.name}
-                              categories={categoryNames}
-                              amount={i.target}
-                              spent={actual}
-                              remaining={0}
-                              apply={(edit) => applyTarget(i.name, edit)}
-                            />
-                          </div>
-                        )
-                      })}
-                    </div>
-                  </>
-                )}
-                <form
-                  className="grid items-end gap-2 md:grid-cols-3"
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    const f = new FormData(e.currentTarget)
-                    const name = String(f.get('name')).trim()
-                    if (
-                      name &&
-                      applyTarget(name, { kind: 'month', amount: cents(Number(f.get('target'))) })
-                    )
-                      e.currentTarget.reset()
-                  }}
-                >
-                  <label>
-                    Person or category
-                    <input id="plan-target" className={control} required name="name" />
-                  </label>
-                  {amount('Monthly target', 'target', true, 0)}
-                  <Button>Set target</Button>
-                </form>
+
               </>
             )}
+            </>}
           </section>
         </div>
       )}

@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest'
 import {
   calendar,
   calendarCells,
-  targetIdeas,
   forecast,
   goalBalance,
   validGoalEdit,
@@ -139,20 +138,6 @@ it('fills exactly the calendar weeks intersecting a month including leap day', (
   expect(cells).toContain('2024-02-29')
   expect(calendarCells(start, end)).toHaveLength(28)
 })
-it('target suggestions exclude pending, hidden, transfer and planned categories while netting reimbursements', () => {
-  const t = { categories: { name: 'Power' }, amount: 50 }
-  const tx = [
-    t,
-    { ...t, amount: -10, is_reimbursement: true },
-    { ...t, pending: true },
-    { ...t, transfer_group_id: 'g' },
-    { ...t, hidden: true },
-    { ...t, exclude_from_totals: true },
-  ] as Transaction[]
-  expect(targetIdeas(tx, [])).toEqual([{ name: 'Power', target: 4000 }])
-  expect(targetIdeas(tx, ['Power'])).toEqual([])
-})
-
 describe('planned category allocation', () => {
   const health = { id: 'h', parent_id: null, name: 'Health' }
   const dentist = { id: 'd', parent_id: 'h', name: 'Dentist' }
@@ -160,9 +145,8 @@ describe('planned category allocation', () => {
   const tx = { amount: 226.8, categories: dentist } as Transaction
   const plan = (transactions: Transaction[], people = { Health: 25000 }) =>
     summarize({ ...ledger, months: { [start]: { people } } }, start, prev, [], transactions, [], undefined, tree)
-  it('counts child spending once and suppresses covered suggestions', () => {
+  it('counts child spending once', () => {
     expect(plan([tx]).rows[0].actual).toBe(22680)
-    expect(targetIdeas([tx], ['Health'], tree)).toEqual([])
     const split = { amount: 30, transaction_splits: [
       { amount: 20, categories: dentist }, { amount: 10, categories: health },
     ] } as Transaction
@@ -170,12 +154,68 @@ describe('planned category allocation', () => {
     expect(plan([split], targets).rows.map(r => r.posted)).toEqual([1000, 2000])
     expect(plan([split]).rows[0].posted).toBe(3000)
   })
-  it('nets categorized reimbursements but preserves linked transfers and payments', () => {
+  it('nets categorized incoming credits but preserves linked transfers and payments', () => {
     const credit = { amount: -20, plaid_category: 'TRANSFER_IN', is_reimbursement: true,
       categories: { ...dentist, kind: 'spend' } } as Transaction
     expect(plan([tx,credit]).rows[0].actual).toBe(20680)
     expect(plan([{ ...credit, transfer_group_id: 'linked' }]).spend).toBe(0)
-    expect(plan([{ ...credit, is_reimbursement: false }]).spend).toBe(0)
+    expect(plan([tx, { ...credit, is_reimbursement: false }]).rows[0].posted).toBe(20680)
     expect(plan([{ ...credit, categories: { ...credit.categories!, name: 'Credit Card Payment' } }]).spend).toBe(0)
+  })
+  it.each([
+    ['Travel', -291.62, 537.01, 24539],
+    ['Dining & Drinks', -110, 2416.25, 230625],
+  ] as const)('includes a recategorized credit in %s totals and details', (name, amount, spent, net) => {
+    const categories = { name, kind: 'spend' }
+    const purchase = { id: 'purchase', amount: spent, categories } as Transaction
+    const credit = { id: 'credit', plaid_category: 'TRANSFER_IN', amount, is_reimbursement: false, categories } as Transaction
+    const calculate = (row: Transaction) => summarize(
+      { ...ledger, months: { [start]: { people: { [name]: 60000 } } } },
+      start, prev, [], [purchase, row], [],
+    )
+    const totals = calculate(credit)
+    expect(totals.income).toBe(0)
+    expect(totals.spend).toBe(net)
+    expect(totals.rows[0].posted).toBe(net)
+    expect(totals.rows[0].entries.map(e => e.transaction.id)).toEqual(['purchase', 'credit'])
+    for (const excluded of [
+      { ...credit, categories: null },
+      { ...credit, categories: { ...credit.categories!, name: 'Transfer' } },
+      { ...credit, transfer_group_id: 'linked' },
+      { ...credit, exclude_from_totals: true },
+    ]) expect(calculate(excluded).rows[0].entries).toHaveLength(1)
+  })
+})
+
+describe('spending plan sections', () => {
+  const mortgage = { id: 'payment', amount: 3095.17, categories: { name: 'Mortgage' } } as Transaction
+  const bill = { ...events[0], kind: 'Bill' as const, link: mortgage.id, category: 'Mortgage', net: 300000 }
+  it('counts a mortgage once with or without a matched reminder', () => {
+    for (const reminders of [[], [bill]]) {
+      const result = summarize(ledger, start, prev, reminders, [mortgage], [])
+      expect(result.bills).toBe(309517)
+      expect(result.paidBills).toHaveLength(1)
+      expect(result.otherEntries).toHaveLength(0)
+      expect(result.other).toBe(0)
+      expect(result.available).toBe(-309517)
+    }
+  })
+  it('excludes covered descendants and itemizes only unplanned portions of splits', () => {
+    const plan = { ...ledger, months: { [start]: { people: { Health: 25000 } } } }
+    const health = { id: 'h', name: 'Health', parent_id: null }
+    const dentist = { id: 'd', name: 'Dentist', parent_id: 'h' }
+    const transactions = [
+      { amount: 226.8, categories: dentist },
+      { amount: 40, transaction_splits: [
+        { categories: dentist, amount: 30 }, { categories: { name: 'Books' }, amount: 10 },
+      ] },
+    ] as Transaction[]
+    const result = summarize(plan, start, prev, [], transactions, [], undefined, [health, dentist])
+    expect(result.otherEntries).toMatchObject([{ category: 'Books', amount: 1000 }])
+    expect(result.rows[0].posted).toBe(25680)
+    expect(result.other).toBe(1000)
+    expect(result.overspending).toBe(680)
+    expect(result.rows[0].entries.map(e => e.amount)).toEqual([22680, 3000])
+    expect(result.available).toBe(-26680)
   })
 })

@@ -144,19 +144,24 @@ export function forecast(
   }
   return result
 }
-// A category excluded from reports can still participate in this plan.
-// A linked transfer always wins. Honor explicit "not a transfer" on unpaired entries.
+// Linked transfers stay excluded until unlinked. For everything else the
+// current PocketLens category takes precedence over the original bank label.
 export function planTransfer(t: Transaction) {
   if (t.transfer_group_id) return true
-  if (t.transfer_opt_out) return false
-  if (/^transfers?$|^credit card payment(s)?$/i.test(t.categories?.name.trim() ?? '')) return true
-  // A categorized statement credit can arrive from Plaid as TRANSFER_IN.
-  if (t.amount < 0 && t.is_reimbursement && t.categories?.kind === 'spend') return false
-  if (t.amount < 0 && isTransferCategory(t)) return true
-  return t.plaid_category === 'TRANSFER_OUT' && !t.categories
+  const name = t.categories?.name.trim()
+  if (name && /^(transfers?|credit card payments?)$/i.test(name)) return true
+  if (name && !/^uncategorized$/i.test(name)) return false
+  if (t.transaction_splits?.some((part) => part.categories?.kind === 'spend')) return false
+  return !t.transfer_opt_out && isTransferCategory(t)
 }
 export function planIncome(t: Transaction) {
-  return !planTransfer(t) && !t.is_reimbursement && t.amount < 0 && t.categories?.kind !== 'spend'
+  return (
+    !planTransfer(t) &&
+    !t.is_reimbursement &&
+    t.amount < 0 &&
+    t.categories?.kind !== 'spend' &&
+    !t.transaction_splits?.some((part) => part.categories?.kind === 'spend')
+  )
 }
 function spendCents(t: Transaction) {
   const value = cents(planAmount(t))
@@ -253,9 +258,26 @@ export function summarize(
   for (const name of pref.skip ?? []) targets.delete(name)
   const lookup = targetLookup(tree, new Set(targets.keys()))
   const used = new Map<string, number>()
-  function allocate(category: string, amount: number) {
+  type Entry = { transaction: Transaction; category: string; amount: number }
+  const plannedEntries = new Map<string, Entry[]>()
+  const otherEntries: Entry[] = []
+  const paidBills: Entry[] = []
+  const billLinks = new Set(events.filter(e => e.kind === 'Bill' && !e.skip && !e.excluded && e.link).map(e => e.link))
+  // Allocate each split once. A specific target takes precedence over automatic bill routing.
+  function allocate(category: string, amount: number, transaction?: Transaction) {
     const target = lookup(category)
-    if (target) used.set(target, (used.get(target) ?? 0) + amount)
+    if (target) {
+      used.set(target, (used.get(target) ?? 0) + amount)
+      if (transaction) {
+        const entries = plannedEntries.get(target) ?? []
+        entries.push({ transaction, category, amount })
+        plannedEntries.set(target, entries)
+      }
+    } else if (transaction) {
+      const bill = billLinks.has(transaction.id) || category.trim().toLowerCase() === 'mortgage'
+      const entries = bill ? paidBills : otherEntries
+      entries.push({ transaction, category, amount })
+    }
   }
   for (const t of spendTx) {
     if (t.transaction_splits?.length)
@@ -263,8 +285,9 @@ export function summarize(
         allocate(
           part.categories?.name ?? '',
           t.is_reimbursement ? -Math.abs(cents(part.amount)) : cents(part.amount),
+          t,
         )
-    else allocate(categories.get(t.id) ?? t.categories?.name ?? '', spendCents(t))
+    else allocate(categories.get(t.id) ?? t.categories?.name ?? '', spendCents(t), t)
   }
   const posted = new Map(used)
   let outstanding = 0
@@ -303,6 +326,7 @@ export function summarize(
       rollover,
       target,
       actual,
+      entries: plannedEntries.get(name) ?? [],
       posted: posted.get(name) ?? 0,
       remaining,
       autoReleased: !!(plan.autoRelease && closedMonth && !rule?.rollover),
@@ -317,7 +341,18 @@ export function summarize(
   // increase to this month's target must not charge new income twice.
   const broughtForward = rows.reduce((s, r) => s + r.rollover, 0)
   const available = income + broughtForward - spend - outstanding - goals - reserved
+  // Paid bills are already in spend. Move them between sections only.
+  const paid = paidBills.reduce((sum, entry) => sum + entry.amount, 0)
+  const bills = outstanding + paid
+  // Display excess separately without changing the amount deducted from available cash.
+  const overspending = rows.reduce((sum, r) => sum + Math.max(0, r.posted - r.target), 0)
+  const other = spend - paid - rows.reduce((sum, r) => sum + r.posted, 0)
   return {
+    bills,
+    overspending,
+    other,
+    otherEntries,
+    paidBills,
     available,
     broughtForward,
     goals,
@@ -330,27 +365,6 @@ export function summarize(
     spendTx,
     excluded,
   }
-}
-
-// Use only posted entries for estimates. Suggestions never affect scheduled totals until accepted.
-export function targetIdeas(txns: Transaction[], existing: string[], tree: PlanCategories = []) {
-  const covered = targetLookup(tree, new Set(existing))
-  const totals = new Map<string, number>()
-  for (const t of txns) {
-    if (t.hidden || t.exclude_from_totals || planTransfer(t) || t.pending || planIncome(t)) continue
-    for (const part of t.transaction_splits?.length ? t.transaction_splits : [t]) {
-      const name = part.categories?.name
-      if (!name || covered(name)) continue
-      totals.set(
-        name,
-        (totals.get(name) ?? 0) + cents(t.is_reimbursement ? -Math.abs(part.amount) : part.amount),
-      )
-    }
-  }
-  return [...totals]
-    .filter(([, target]) => target > 0)
-    .sort((a, b) => b[1] - a[1])
-    .map(([name, target]) => ({ name, target }))
 }
 
 export function calendarCells(start: string, end: string) {

@@ -32,7 +32,6 @@ type Props = {
   autoReleased?: boolean
   released?: boolean
   summary?: string
-  suggested?: boolean
   categories: string[]
   apply: (edit: TargetEdit) => boolean
 }
@@ -47,7 +46,6 @@ export function ExpenseMenu({
   autoReleased,
   released,
   summary,
-  suggested,
   categories,
   apply,
 }: Props) {
@@ -92,27 +90,20 @@ export function ExpenseMenu({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
-          {suggested ? (
-            <DropdownMenuItem onSelect={() => save({ kind: 'month', amount })}>
-              Use target
+          <DropdownMenuItem
+            disabled={autoReleased || !!rule?.rollover || remaining <= 0}
+            onSelect={() => save({ kind: released ? 'restore' : 'release' })}
+          >
+            {released ? 'Restore unspent funds' : 'Release unspent funds'}
+          </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => show('month')}>{titles.month}</DropdownMenuItem>
+          {rule?.rollover ? (
+            <DropdownMenuItem onSelect={() => show('rollover')}>
+              {titles.rollover}
             </DropdownMenuItem>
           ) : (
-            <DropdownMenuItem
-              disabled={autoReleased || !!rule?.rollover || remaining <= 0}
-              onSelect={() => save({ kind: released ? 'restore' : 'release' })}
-            >
-              {released ? 'Restore unspent funds' : 'Release unspent funds'}
-            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => show('skip')}>{titles.skip}</DropdownMenuItem>
           )}
-          <DropdownMenuItem onSelect={() => show('month')}>{titles.month}</DropdownMenuItem>
-          {!suggested &&
-            (rule?.rollover ? (
-              <DropdownMenuItem onSelect={() => show('rollover')}>
-                {titles.rollover}
-              </DropdownMenuItem>
-            ) : (
-              <DropdownMenuItem onSelect={() => show('skip')}>{titles.skip}</DropdownMenuItem>
-            ))}
           <DropdownMenuSeparator />
           <DropdownMenuItem onSelect={() => show('series')}>{titles.series}</DropdownMenuItem>
         </DropdownMenuContent>
@@ -223,7 +214,7 @@ export function ExpenseMenu({
                     {titles.series}
                   </Button>
                 )}
-                {mode === 'series' && !suggested && (
+                {mode === 'series' && (
                   <Button type="button" variant="outline" onClick={() => show('end')}>
                     {titles.end}
                   </Button>
