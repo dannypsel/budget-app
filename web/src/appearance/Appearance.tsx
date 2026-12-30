@@ -6,7 +6,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { Art } from './Scenes'
+import { Art, Panorama } from './Scenes'
 import { scenes, type Scene } from './palettes'
 import './appearance.css'
 
@@ -116,6 +116,7 @@ export function Greeting({ children }: { children: ReactNode }) {
     <div className={'pl-banner' + (motion ? ' pl-moving' : '')}>
       <div>{children}</div>
       <div className="pl-art">
+        {!urls[scene[0]] && <Panorama scene={scene} />}
         <Art scene={scene} artwork={urls[scene[0]]} />
       </div>
     </div>

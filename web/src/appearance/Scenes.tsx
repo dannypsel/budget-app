@@ -74,6 +74,38 @@ function Crown({
   )
 }
 
+// Extend the landscape without stretching the foreground figures or picker thumbnails.
+export function Panorama({ scene }: { scene: Scene }) {
+  const [id, , , , , , dark, mid, light] = scene
+  const uid = useId()
+  const day = ['tree', 'bloom', 'snow', 'heart', 'harvest'].includes(id)
+  const sunset = id === 'wind' || id === 'gust'
+  const blue = id === 'azure' || id === 'koi'
+  const top = day ? (id === 'tree' ? '#d4efda' : light) : blue ? '#226ccd' : id === 'wind' ? mid : dark
+  const bottom = day ? '#fff9ee' : blue ? '#bfefff' : sunset ? light : mid
+  return (
+    <svg className="pl-panorama" viewBox="0 0 700 148" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id={uid} x2="0" y2="1">
+          <stop stopColor={top} />
+          <stop offset="1" stopColor={bottom} />
+        </linearGradient>
+      </defs>
+      <path d="M0 0H700V148H0Z" fill={`url(#${uid})`} />
+      {list(32).map(i => (
+        <circle key={i} cx={i * 71 % 590} cy={i * i * 17 % 110}
+          r={i % 5 ? 1 : 2} fill="white" opacity=".65" />
+      ))}
+      <path d="M0 110L90 74L163 103L266 48L360 90L445 66L560 103L700 59V148H0Z"
+        fill={blue ? 'white' : day ? mid : dark} opacity=".28" />
+      <path d="M0 114Q102 74 236 114T465 99T700 128V148H0Z"
+        fill={blue ? 'white' : day ? mid : dark} opacity=".54" />
+      <path d="M0 139Q98 158 204 126T435 136T700 114V148H0Z"
+        fill={blue ? 'white' : dark} opacity=".78" />
+    </svg>
+  )
+}
+
 export function Art({ scene, artwork }: { scene: Scene; artwork?: string }) {
   const [id, , , , , , dark, mid, light] = scene
   const uid = useId()

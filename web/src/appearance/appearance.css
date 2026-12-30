@@ -103,7 +103,9 @@
   min-height: 106px;
 }
 .pl-banner > div:first-child {
-  width: 60%;
+  position: relative;
+  z-index: 1;
+  width: 40%;
   padding: 16px 0 16px clamp(14px, 3vw, 32px);
   overflow-wrap: anywhere;
 }
@@ -122,18 +124,21 @@
 .pl-art {
   position: absolute;
   inset: 0 0 0 auto;
-  width: min(44%, 320px);
-  mask-image: linear-gradient(to right, transparent, black 33%);
+  width: 70%;
+  container-type: size;
+  overflow: hidden;
+  pointer-events: none;
+  mask-image: linear-gradient(to right, transparent, black 24%);
 }
 @media (max-width: 560px) {
   .pl-banner {
     min-height: 88px;
   }
-  .pl-art svg {
-    transform: translateX(8%);
+  .pl-banner > div:first-child {
+    width: 50%;
   }
   .pl-art {
-    mask-image: linear-gradient(to right, transparent 8%, black 38%);
+    mask-image: linear-gradient(to right, transparent 22%, black 52%);
   }
   .pl-banner p {
     font-size: 12px;
@@ -291,11 +296,14 @@
 .pl-banner:has(.pl-poster) {
   min-height: 148px;
 }
-.pl-banner:has(.pl-village) .pl-art {
-  width: min(45%, 222px);
+html:not(.dark) .pl-banner:has(.pl-village) {
+  background: #d9f1fc;
 }
-.pl-art:has(.pl-poster) {
-  mask-image: linear-gradient(to right, transparent, black 26%);
+.pl-art .pl-glass img {
+  object-position: 50% 44.35%;
+}
+.pl-art .pl-village img {
+  object-position: 50% 31%;
 }
 .pl-banner:has(.pl-poster) .pl-poster svg {
   filter: drop-shadow(0 0 3px #8bfaff);
@@ -313,12 +321,6 @@
 @media (max-width: 560px) {
   .pl-banner:has(.pl-poster) {
     min-height: 118px;
-  }
-  .pl-banner:has(.pl-poster) > div:first-child {
-    width: 54%;
-  }
-  .pl-banner:has(.pl-poster) .pl-art {
-    width: 49%;
   }
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -364,4 +366,22 @@
 }
 .pl-banner:has(.pl-poster) > div:first-child {
   box-sizing: border-box;
+}
+
+/* A wide crop cuts off the subjects of the 340 × 160 vector scenes. */
+.pl-panorama {
+  display: none;
+}
+@container (aspect-ratio > 3/1) {
+  .pl-panorama {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  .pl-panorama + svg {
+    position: absolute;
+    inset: 0 0 0 auto;
+    max-width: 300cqh;
+    mask-image: linear-gradient(to right, transparent, black 34%);
+  }
 }
