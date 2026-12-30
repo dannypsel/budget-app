@@ -24,7 +24,7 @@ import { cn } from '@/lib/utils'
 const cardClass = 'card-surface border-0 p-6'
 
 function CardTitle() {
-  return <h3 className="text-xl font-medium leading-7 text-foreground">Plaid Connection</h3>
+  return <h3 className="text-xl font-medium leading-7 text-foreground">Plaid connections</h3>
 }
 
 export function PlaidCredentialsCard({ highlight = false }: { highlight?: boolean }) {
@@ -86,7 +86,7 @@ export function PlaidCredentialsCard({ highlight = false }: { highlight?: boolea
 
   if (status.data?.configured) {
     return (
-      <Card className={cn(cardClass, 'space-y-3')}>
+      <Card className="space-y-3 border-0 bg-transparent px-5 pt-5 shadow-none hover:shadow-none">
         <CardTitle />
         <div className="flex items-center gap-4">
           <span
@@ -100,7 +100,7 @@ export function PlaidCredentialsCard({ highlight = false }: { highlight?: boolea
               {status.data.client_id_masked}
             </p>
             <p className="text-xs font-semibold text-muted-foreground">
-              {status.data.items_used}/{status.data.item_limit} banks · {status.data.env}
+              {status.data.items_used}/{status.data.item_limit} connections · {status.data.env}
             </p>
           </div>
           <Button
@@ -108,15 +108,14 @@ export function PlaidCredentialsCard({ highlight = false }: { highlight?: boolea
             size="sm"
             className="shrink-0 gap-1.5 rounded-full text-destructive hover:bg-error-container hover:text-destructive"
             onClick={() => remove.mutate()}
-            disabled={remove.isPending}
+            disabled={remove.isPending || (status.data.items_used ?? 0) > 0}
           >
             <Trash2 className="h-4 w-4" />
             Remove
           </Button>
         </div>
         <p className="text-xs text-muted-foreground">
-          Banks you link count against this Plaid account's Item limit. Unlink all banks before
-          removing credentials.
+          Each bank login uses one connection. Disconnect all banks before removing credentials.
         </p>
       </Card>
     )

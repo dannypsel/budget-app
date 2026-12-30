@@ -1,6 +1,6 @@
-import { useState } from "react";
-import { LogOut, Menu, Settings as SettingsIcon, User } from "lucide-react";
-import { Link } from "react-router-dom";
+import { useState } from 'react'
+import { EyeOff, LogOut, Menu, RefreshCw, Settings as SettingsIcon, User } from 'lucide-react'
+import { Link } from 'react-router-dom'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -8,27 +8,32 @@ import {
   DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Sheet, SheetContent } from "@/components/ui/sheet";
-import { SidebarContent } from "@/components/Sidebar";
-import { useAuth } from "@/lib/auth";
-import NotificationBell from "./NotificationBell";
+} from '@/components/ui/dropdown-menu'
+import { Sheet, SheetContent } from '@/components/ui/sheet'
+import { SidebarContent } from '@/components/Sidebar'
+import { useAuth } from '@/lib/auth'
+import { Button } from '@/components/ui/button'
+import { useSyncInProgress, useTriggerSync } from '@/data/hooks'
+import NotificationBell from './NotificationBell'
 
 // The top bar no longer carries the primary nav — that moved to the sidebar.
 // Mobile gets a hamburger (top-left) opening the sidebar as a slide-over;
 // desktop keeps the persistent rail. Brand lives in the sidebar now.
 
-export default function TopAppBar() {
-  const { user, signOut } = useAuth();
-  const initial = user?.email?.charAt(0).toUpperCase();
-  const [drawerOpen, setDrawerOpen] = useState(false);
+export default function TopAppBar({ onHide, title }: { onHide?: () => void; title: string }) {
+  const { user, signOut } = useAuth()
+  const sync = useTriggerSync()
+  const syncing = useSyncInProgress()
+  const busy = sync.isPending || syncing
+  const initial = user?.email?.charAt(0).toUpperCase()
+  const [drawerOpen, setDrawerOpen] = useState(false)
 
   return (
     <>
-      <header className="sticky top-0 z-40 w-full border-b border-border/60 bg-background/80 backdrop-blur-sm">
+      <header className="sticky top-0 z-40 w-full border-b border-border/60 bg-card backdrop-blur-sm">
         {/* h-[72px] is pinned — AllTransactionsPage's sticky bar offsets by it (top-[72px]) */}
         <div className="page-container flex h-[72px] items-center justify-between">
-          <div className="flex items-center gap-1">
+          <div className="flex items-center min-w-0 gap-1">
             {/* Hamburger: mobile slide-over sidebar */}
             <button
               type="button"
@@ -38,6 +43,9 @@ export default function TopAppBar() {
             >
               <Menu className="h-5 w-5" aria-hidden />
             </button>
+            <span className="truncate text-base font-semibold sm:text-xl">{title}</span>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
             {/* Profile affordance: opens account menu (identity + Settings + Sign out). */}
             <DropdownMenu>
               <DropdownMenuTrigger
@@ -74,9 +82,27 @@ export default function TopAppBar() {
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-          </div>
-
-          <div className="flex items-center gap-1">
+            <Button
+              variant="outline"
+              className="h-10 gap-2 rounded-full border-border bg-card px-4 text-muted-foreground shadow-none hover:bg-surface-container-high hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => sync.mutate()}
+              aria-busy={busy}
+              title="Sync linked accounts"
+              disabled={busy}
+            >
+              <RefreshCw className={busy ? 'h-4 w-4 animate-spin' : 'h-4 w-4'} aria-hidden />
+              {busy ? 'Syncing…' : 'Sync'}
+            </Button>
+            {onHide && (
+              <button
+                aria-label="Hide screen"
+                title="Hide screen"
+                onClick={onHide}
+                className="grid size-10 place-items-center rounded-full hover:bg-accent"
+              >
+                <EyeOff className="size-5" />
+              </button>
+            )}
             <NotificationBell />
           </div>
         </div>
@@ -89,5 +115,5 @@ export default function TopAppBar() {
         </SheetContent>
       </Sheet>
     </>
-  );
+  )
 }

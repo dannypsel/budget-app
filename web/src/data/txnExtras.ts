@@ -35,7 +35,7 @@ export async function addTxnTagByName(txnId: UUID, name: string, color: string):
   const { data: existing, error: findError } = await supabase
     .from('tags')
     .select('id')
-    .ilike('name', trimmed)
+    .ilike('name', trimmed.replace(/[\\%_]/g, '\\$&'))
     .maybeSingle()
   if (findError) throw findError
   let tagId = (existing as { id: UUID } | null)?.id

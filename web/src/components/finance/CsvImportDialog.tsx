@@ -1,15 +1,6 @@
-// CSV transaction importer dialog.
-//
-// The parse + insert machinery already existed (lib/csv.ts parseCsv and
-// data/transactions.ts importTransactions); the old /import page was disabled
-// upstream, so this dialog is the UI that was missing. Flow:
-//   1. pick a Plaid-synced account (separate/manual accounts live in a
-//      different table and can't receive imported rows)
-//   2. choose a CSV file -> parsed in-browser, never uploaded anywhere
-//   3. map Date / Amount / Merchant columns (auto-guessed from header names)
-//   4. preview, then import; duplicates are skipped idempotently by
-//      importTransactions (synthetic plaid_transaction_id + upsert).
-
+// Select a source and date window before choosing a destination. Never
+// infer the card from a Simplifi nickname or a last-four match.
+import { csvSources, guessColumn, parseAmountLoose, parseDateLoose } from '@/lib/csvImport'
 import { useMemo, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
@@ -45,35 +36,6 @@ export type CsvImportDialogProps = {
   onOpenChange: (open: boolean) => void
 }
 
-export function guessColumn(headers: string[], candidates: string[]): string {
-  const lowered = headers.map((h) => h.toLowerCase())
-  for (const c of candidates) {
-    const i = lowered.findIndex((h) => h.includes(c))
-    if (i >= 0) return headers[i]
-  }
-  return ''
-}
-
-/** Parse a loose date into yyyy-MM-dd. Returns null when unparseable. */
-export function parseDateLoose(raw: string): string | null {
-  const s = raw.trim()
-  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/)
-  if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`
-  m = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})/)
-  if (m) {
-    const year = m[3].length === 2 ? `20${m[3]}` : m[3]
-    return `${year}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`
-  }
-  return null
-}
-
-export function parseAmountLoose(raw: string): number | null {
-  const cleaned = raw.replace(/[$,\s]/g, '').replace(/[()]/g, (c) => (c === '(' ? '-' : ''))
-  if (!cleaned || cleaned === '-' || cleaned === '.') return null
-  const n = Number(cleaned)
-  return Number.isFinite(n) ? n : null
-}
-
 export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImportDialogProps) {
   const qc = useQueryClient()
   const [accountId, setAccountId] = useState<string>('')
@@ -86,6 +48,10 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
   const [importing, setImporting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const [source, setSource] = useState('')
+  const [fromDate, setFromDate] = useState('')
+  const [toDate, setToDate] = useState('')
+  const { index, labels } = useMemo(() => csvSources(parsed), [parsed])
   const activeAccounts = useMemo(() => accounts.filter((a) => a.is_active), [accounts])
 
   const mappedRows = useMemo<(ImportRow & { skipped: boolean })[]>(() => {
@@ -94,7 +60,8 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
     const ai = parsed.headers.indexOf(amountCol)
     const mi = parsed.headers.indexOf(merchantCol)
     if (di < 0 || ai < 0 || mi < 0) return []
-    return parsed.rows.map((r) => {
+    if (index >= 0 && !source) return []
+    return parsed.rows.filter(r => index < 0 || r[index].trim() === source).map((r) => {
       const date = parseDateLoose(r[di] ?? '')
       let amount = parseAmountLoose(r[ai] ?? '')
       // DB convention: positive = spend. Bank exports usually show spending as
@@ -102,14 +69,19 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
       if (amount != null && spendNegative) amount = -amount
       const merchant = (r[mi] ?? '').trim()
       const skipped = date == null || amount == null || merchant === ''
-      return { date: date ?? '', amount: amount ?? 0, merchant, skipped }
+      return { date: date ?? '', amount: amount ?? 0, merchant, skipped, sourceAccount: source || undefined }
     })
-  }, [parsed, dateCol, amountCol, merchantCol, spendNegative])
+      .filter(r => !r.date || ((!fromDate || r.date >= fromDate) && (!toDate || r.date <= toDate)))
+  }, [parsed, dateCol, amountCol, merchantCol, spendNegative, index, source, fromDate, toDate])
 
   const validCount = mappedRows.filter((r) => !r.skipped).length
   const skippedCount = mappedRows.filter((r) => r.skipped).length
 
   function reset() {
+    setAccountId('')
+    setSource('')
+    setFromDate('')
+    setToDate('')
     setParsed(null)
     setFileName('')
     setDateCol('')
@@ -120,7 +92,7 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
 
   async function onFile(file: File | undefined) {
     if (!file) return
-    setError(null)
+    reset()
     try {
       const text = await file.text()
       const p = parseCsv(text)
@@ -128,12 +100,18 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
         setError('That file has no data rows.')
         return
       }
+      const sources = csvSources(p)
+      if (sources.index >= 0 && p.rows.some(r => !r[sources.index].trim())) {
+        setError('Some rows have no source account. Fill those in before importing.')
+        return
+      }
+      if (sources.labels.length === 1) setSource(sources.labels[0])
       setParsed(p)
       setFileName(file.name)
       setDateCol((v) => v || guessColumn(p.headers, ['date', 'posted', 'transaction date']))
       setAmountCol((v) => v || guessColumn(p.headers, ['amount']))
       setMerchantCol(
-        (v) => v || guessColumn(p.headers, ['merchant', 'description', 'name', 'payee', 'memo']),
+        (v) => v || guessColumn(p.headers, ['merchant', 'description', 'payee', 'memo', 'name']),
       )
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not read that file.')
@@ -141,7 +119,11 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
   }
 
   async function onImport() {
-    if (!accountId) {
+    if (index >= 0 && !source) {
+      setError('Choose a source account first.')
+      return
+    }
+    if (!activeAccounts.some(a => a.id === accountId)) {
       setError('Pick an account first.')
       return
     }
@@ -189,7 +171,7 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
       reset()
       onOpenChange(false)
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Import failed.')
+      setError((e as { message?: string }).message || 'Import failed.')
     } finally {
       setImporting(false)
     }
@@ -205,7 +187,7 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
         onOpenChange(v)
       }}
     >
-      <DialogContent className="max-w-xl">
+      <DialogContent className="max-h-[90vh] overflow-y-auto max-w-xl">
         <DialogHeader>
           <DialogTitle>Import transactions from CSV</DialogTitle>
           <DialogDescription>
@@ -215,23 +197,6 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
         </DialogHeader>
 
         <div className="flex flex-col gap-4">
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="csv-account">Account</Label>
-            <Select value={accountId} onValueChange={setAccountId}>
-              <SelectTrigger id="csv-account">
-                <SelectValue placeholder="Choose a synced account" />
-              </SelectTrigger>
-              <SelectContent>
-                {activeAccounts.map((a) => (
-                  <SelectItem key={a.id} value={a.id}>
-                    {a.name}
-                    {a.mask ? ` ••${a.mask}` : ''}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="csv-file">CSV file</Label>
             <Input
@@ -245,6 +210,49 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
                 {fileName} — {parsed?.rows.length ?? 0} rows
               </p>
             )}
+          </div>
+
+          {index >= 0 && (
+            <div className="grid gap-2">
+              <Label htmlFor="csv-source">Source account in file</Label>
+              <select id="csv-source" className="h-10 rounded-md border bg-card px-2"
+                value={source} onChange={e => {
+                  setSource(e.target.value)
+                  setAccountId('')
+                  setFromDate('')
+                  setToDate('')
+                  setError(null)
+                }}>
+                <option value="">Choose one source account</option>
+                {labels.map(label => <option key={label} value={label}>{label}</option>)}
+              </select>
+              <p className="text-xs text-muted-foreground">
+                Import one account at a time. If the label spans multiple cards, select only the dates for this card.
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <label>From<input className="block w-full" type="date" value={fromDate}
+                  onChange={e => setFromDate(e.target.value)} /></label>
+                <label>Through<input className="block w-full" type="date" value={toDate}
+                  onChange={e => setToDate(e.target.value)} /></label>
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="csv-account">Destination account</Label>
+            <Select value={accountId} onValueChange={setAccountId}>
+              <SelectTrigger id="csv-account">
+                <SelectValue placeholder="Choose a synced account" />
+              </SelectTrigger>
+              <SelectContent>
+                {activeAccounts.map((a) => (
+                  <SelectItem key={a.id} value={a.id}>
+                    {a.name}
+                    {a.mask ? ` ••${a.mask}` : ''} · Ref {a.id.slice(0, 6)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
 
           {parsed && (
@@ -318,7 +326,7 @@ export default function CsvImportDialog({ open, accounts, onOpenChange }: CsvImp
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
-          <Button onClick={() => void onImport()} disabled={importing || validCount === 0}>
+          <Button onClick={() => void onImport()} disabled={importing || !accountId || validCount === 0 || (index >= 0 && !source)}>
             <Upload aria-hidden="true" className="mr-2 h-4 w-4" />
             {importing ? 'Importing…' : `Import ${validCount} row${validCount === 1 ? '' : 's'}`}
           </Button>

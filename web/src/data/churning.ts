@@ -1,3 +1,4 @@
+import { localRecords, subPreview } from './subPreview'
 // Churning tracker storage: cards, signup bonuses, and card credits.
 // Direct PostgREST; every query explicitly filters user_id to the caller, and
 // RLS (user_id = auth.uid()) remains as defense in depth.
@@ -6,7 +7,7 @@
 // amount < 0 = income/inflow.
 
 import { supabase } from '@/lib/supabase'
-import { netQualifyingSpend } from '@/lib/churning'
+import { spendBreakdown, type Charge } from '@/lib/churnActivity'
 import type {
   ChurnBonus,
   ChurnBonusInsert,
@@ -38,10 +39,12 @@ export async function fetchChurnCards(): Promise<ChurnCard[]> {
     .eq('user_id', userId)
     .order('created_at', { ascending: false })
   if (error) throw error
+  if (subPreview) return localRecords<ChurnCard>(userId,'cards').read((data ?? []) as ChurnCard[])
   return (data ?? []) as ChurnCard[]
 }
 
 export async function fetchChurnCard(id: UUID): Promise<ChurnCard | null> {
+  if (subPreview) return (await fetchChurnCards()).find(c=>c.id===id) ?? null
   const userId = await requireUserId()
   const { data, error } = await supabase
     .from('churn_cards')
@@ -55,6 +58,7 @@ export async function fetchChurnCard(id: UUID): Promise<ChurnCard | null> {
 
 export async function createChurnCard(card: ChurnCardInsert): Promise<ChurnCard> {
   const userId = await requireUserId()
+  if (subPreview) return localRecords<ChurnCard>(userId,'cards').add(card)
   const { data, error } = await supabase
     .from('churn_cards')
     .insert({ ...card, user_id: userId })
@@ -66,12 +70,14 @@ export async function createChurnCard(card: ChurnCardInsert): Promise<ChurnCard>
 
 export async function updateChurnCard(id: UUID, patch: Partial<ChurnCardInsert>): Promise<void> {
   const userId = await requireUserId()
+  if (subPreview) return localRecords<ChurnCard>(userId,'cards').put(id,patch)
   const { error } = await supabase.from('churn_cards').update(patch).eq('id', id).eq('user_id', userId)
   if (error) throw error
 }
 
 export async function deleteChurnCard(id: UUID): Promise<void> {
   const userId = await requireUserId()
+  if (subPreview) return localRecords<ChurnCard>(userId,'cards').put(id,null)
   const { error } = await supabase.from('churn_cards').delete().eq('id', id).eq('user_id', userId)
   if (error) throw error
 }
@@ -80,10 +86,11 @@ export async function deleteChurnCard(id: UUID): Promise<void> {
 
 /** A card's bonuses, nearest spend-by date first. */
 export async function fetchChurnBonuses(cardId: UUID): Promise<ChurnBonus[]> {
+  if (subPreview) return (await fetchAllChurnBonuses()).filter(b=>b.card_id===cardId)
   const userId = await requireUserId()
   const { data, error } = await supabase
     .from('churn_bonuses')
-    .select('*')
+    .select('*,bonus_monitors(account_id,start_date,end_date,target_cents,spend_cents,at_risk,late_ids)')
     .eq('card_id', cardId)
     .eq('user_id', userId)
     .order('spend_by_date', { ascending: true })
@@ -96,15 +103,18 @@ export async function fetchAllChurnBonuses(): Promise<ChurnBonus[]> {
   const userId = await requireUserId()
   const { data, error } = await supabase
     .from('churn_bonuses')
-    .select('*, churn_cards(card_name)')
+    .select(subPreview ? '*, churn_cards(card_name)' : '*,churn_cards(card_name),bonus_monitors(account_id,start_date,end_date,target_cents,spend_cents,at_risk,late_ids)')
     .eq('user_id', userId)
     .order('spend_by_date', { ascending: true })
+    .overrideTypes<ChurnBonus[], { merge: false }>()
   if (error) throw error
+  if (subPreview) return localRecords<ChurnBonus>(userId,'bonuses').read((data ?? []) as ChurnBonus[])
   return (data ?? []) as ChurnBonus[]
 }
 
 export async function createChurnBonus(bonus: ChurnBonusInsert): Promise<ChurnBonus> {
   const userId = await requireUserId()
+  if (subPreview) return localRecords<ChurnBonus>(userId,'bonuses').add({status:'in_progress', ...bonus})
   const { data, error } = await supabase
     .from('churn_bonuses')
     .insert({ ...bonus, user_id: userId })
@@ -116,12 +126,14 @@ export async function createChurnBonus(bonus: ChurnBonusInsert): Promise<ChurnBo
 
 export async function updateChurnBonus(id: UUID, patch: Partial<ChurnBonusInsert>): Promise<void> {
   const userId = await requireUserId()
+  if (subPreview) return localRecords<ChurnBonus>(userId,'bonuses').put(id,patch)
   const { error } = await supabase.from('churn_bonuses').update(patch).eq('id', id).eq('user_id', userId)
   if (error) throw error
 }
 
 export async function deleteChurnBonus(id: UUID): Promise<void> {
   const userId = await requireUserId()
+  if (subPreview) return localRecords<ChurnBonus>(userId,'bonuses').put(id,null)
   const { error } = await supabase.from('churn_bonuses').delete().eq('id', id).eq('user_id', userId)
   if (error) throw error
 }
@@ -227,35 +239,17 @@ export async function detectCreditsAfterImport(): Promise<number> {
 // ── qualifying spend ────────────────────────────────────────────────────────
 
 /** Net qualifying spend on the card's linked account inside the bonus window:
- *  outflows minus reimbursements/refunds (bill payments are neither), with
+ *  purchases minus refunds (issuer benefits and payments excluded), with
  *  the card's annual-fee charge always excluded.
- *  Same exclusions as every spend total. Pending charges count, as in
- *  Simplifi: Plaid replaces a pending row with its posted twin, so nothing
- *  is counted twice. */
+ *  Include active pending purchases and refunds in the same total as posted activity. */
 export async function fetchQualifyingSpend(opts: {
   accountId: UUID
   startDate: string // yyyy-MM-dd, inclusive
   endDate: string // yyyy-MM-dd, inclusive
   annualFee?: number | string | null
 }): Promise<number> {
-  const { data, error } = await supabase
-    .from('transactions')
-    .select('amount, plaid_category_detail, merchant_name, description')
-    .eq('account_id', opts.accountId)
-    .gte('effective_date', opts.startDate)
-    .lte('effective_date', opts.endDate)
-    .eq('exclude_from_totals', false)
-    .is('transfer_group_id', null)
-  if (error) throw error
-  return netQualifyingSpend(
-    (data ?? []) as {
-      amount: number | string
-      plaid_category_detail: string | null
-      merchant_name: string | null
-      description: string | null
-    }[],
-    opts.annualFee,
-  )
+  const rows = await cardActivity(opts.accountId, opts.startDate, opts.endDate)
+  return spendBreakdown(rows, opts.startDate, opts.endDate, opts.annualFee).qualifying
 }
 
 export interface QualifyingWindow {
@@ -269,7 +263,7 @@ export interface QualifyingWindow {
 }
 
 /** Qualifying spend for several (account, window) pairs with the same
- *  exclusions as fetchQualifyingSpend (net of reimbursements, pending
+ *  exclusions as fetchQualifyingSpend (net of refunds, pending
  *  included, annual-fee charge excluded).
  *  One query per distinct account covers the union of its windows;
  *  per-window sums are computed client-side. Returns a map from the
@@ -293,28 +287,75 @@ export async function fetchQualifyingSpendBatch(
   }
 
   for (const [accountId, { start, end, list }] of byAccount) {
-    const { data, error } = await supabase
-      .from('transactions')
-      .select('amount, effective_date, plaid_category_detail, merchant_name, description')
-      .eq('account_id', accountId)
-      .gte('effective_date', start)
-      .lte('effective_date', end)
-      .eq('exclude_from_totals', false)
-      .is('transfer_group_id', null)
-      if (error) throw error
-    const rows = (data ?? []) as {
-      amount: number | string
-      effective_date: string
-      plaid_category_detail: string | null
-      merchant_name: string | null
-      description: string | null
-    }[]
-    for (const w of list) {
-      const inWindow = rows.filter(
-        (r) => r.effective_date >= w.startDate && r.effective_date <= w.endDate,
-      )
-      totals.set(w.key, netQualifyingSpend(inWindow, w.annualFee))
-    }
+    const rows = await cardActivity(accountId, start, end)
+    for (const w of list)
+      totals.set(w.key, spendBreakdown(rows, w.startDate, w.endDate, w.annualFee).qualifying)
   }
   return totals
+}
+
+// Narrow, paged reads for the active card and its evidence. Authorizations
+// use effective_date for SUBs, statement credits use their posting date.
+export async function cardActivity(account: string, start: string, end: string) {
+  const user = await requireUserId()
+  const rows: Charge[] = []
+  for (let offset = 0; ; offset += 500) {
+    const { data, error } = await supabase
+      .from('transactions')
+      .select(
+        'id,account_id,date,effective_date,merchant_name,description,original_description,amount,pending,exclude_from_totals,transfer_group_id,transfer_kind,transfer_reference,hidden,pending_retired,categories(name),transaction_splits(id,amount,categories(name))',
+      )
+      .eq('user_id', user)
+      .eq('account_id', account)
+      .or(
+        `and(effective_date.gte.${start},effective_date.lte.${end}),and(date.gte.${start},date.lte.${end})`,
+      )
+      .order('date', { ascending: false })
+      .order('id')
+      .range(offset, offset + 499)
+      // Both category joins are many-to-one. The untyped client infers arrays.
+      .overrideTypes<Charge[], { merge: false }>()
+    if (error) throw error
+    rows.push(...(data || []))
+    if (!data || data.length < 500) return rows
+  }
+}
+
+// Include inactive feeds so an older card never appears unlinked. Limit the
+// embedded relation per account, not across the household's entire history.
+export async function fetchCardAccounts() {
+  const userId = await requireUserId()
+  const { data, error } = await supabase.from('accounts')
+    .select('id,name,official_name,mask,is_active,plaid_item_id,created_at,transactions(date)')
+    .eq('user_id', userId)
+    .eq('type', 'credit')
+    .eq('transactions.pending', false)
+    .not('transactions.plaid_transaction_id', 'like', 'manual:*')
+    .not('transactions.plaid_transaction_id', 'like', 'csv:*')
+    .not('transactions.plaid_transaction_id', 'like', 'simplifi-*')
+    .order('date', { referencedTable: 'transactions' })
+    .limit(1, { referencedTable: 'transactions' })
+    .order('name')
+  if (error) throw error
+  return (data ?? []).map(({ transactions, ...account }) => ({
+    ...account, firstPosted: transactions[0]?.date as string | undefined,
+  }))
+}
+
+// Discover products without templates in one query, without loading each
+// account's full purchase history. The same per-card matcher validates labels.
+export async function benefitPostings(accounts: string[], start: string, end: string) {
+  const user = await requireUserId()
+  const rows: Charge[]=[]
+  for(let offset=0;;offset+=500){
+    const {data,error}=await supabase.from('transactions')
+      .select('id,account_id,date,effective_date,merchant_name,description,original_description,amount,pending,exclude_from_totals,transfer_group_id,transfer_kind,transfer_reference,hidden,pending_retired')
+      .eq('user_id',user).in('account_id',accounts).eq('pending',false).lt('amount',0)
+      .gte('date',start).lte('date',end)
+      .or('description.ilike.*credit*,merchant_name.ilike.*credit*,original_description.ilike.*credit*,original_description.ilike.*reimbursement*,description.ilike.*reimbursement*,merchant_name.ilike.*reimbursement*')
+      .order('id').range(offset,offset+499).overrideTypes<Charge[],{merge:false}>()
+    if(error) throw error
+    rows.push(...(data || []))
+    if(!data || data.length<500) return rows
+  }
 }

@@ -94,21 +94,23 @@ let inFlight: Promise<SyncSummary> | null = null
  *  still running. A refresh that outlasts the API Gateway timeout is followed
  *  to completion via sync_log. Concurrent callers (sign-in auto-sync + a tap)
  *  share one run. */
-export function triggerSync(): Promise<SyncSummary> {
-  inFlight ??= runSync().finally(() => {
+export function triggerSync(automatic = false): Promise<SyncSummary> {
+  inFlight ??= runSync(undefined, automatic).finally(() => {
     inFlight = null
   })
   return inFlight
 }
 
-async function runSync(sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))): Promise<SyncSummary> {
+async function runSync(sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms)), automatic = false): Promise<SyncSummary> {
   const sinceISO = new Date(Date.now() - 5000).toISOString()
-  const res = await postOnce('/sync/trigger')
+  const res = await postOnce(automatic ? '/sync/trigger?automatic=true' : '/sync/trigger')
   if (res === 'timeout') return waitForSyncLog(sinceISO, sleep)
+  if (res.status === 409) throw new Error('Refresh already in progress. Check back shortly.')
   if (!res.ok) throw new Error(`Sync failed: HTTP ${res.status}`)
   const body = (await res.json().catch(() => ({}))) as Record<string, unknown>
   return {
-    status: typeof body.status === 'string' ? body.status : 'ok',
+    status: (asNumber(body.reconcile_incomplete) ?? 0) > 0 || (asNumber(body.items_skipped) ?? 0) > 0 || (asNumber(body.items_failed) ?? 0) > 0 || (asNumber(body.reconcile_failed) ?? 0) > 0
+      ? 'partial' : typeof body.status === 'string' ? body.status : 'ok',
     items_synced: asNumber(body.items_synced),
     transactions_added: asNumber(body.transactions_added),
     transactions_modified: asNumber(body.transactions_modified),
@@ -122,6 +124,7 @@ export const __runSyncForTest = runSync
  *  numbers (e.g. from an older fire-and-forget backend) — always returns a
  *  complete sentence. */
 export function describeSyncSummary(summary: SyncSummary): string {
+  if (summary.status === 'partial') return 'Sync incomplete. Some bank activity could not be refreshed. Check linked accounts in Settings.'
   const added = summary.transactions_added ?? 0
   const items = summary.items_synced ?? 0
   const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
@@ -142,23 +145,27 @@ export async function requestBackfill(itemId: string): Promise<void> {
 /** Result of a full sync request. `cooldown` means the user full-synced too
  *  recently; `next_at` is when the next one is allowed (ISO-8601). */
 export type BackfillAllResult =
-  | { status: 'ok'; items: number }
+  | { status: 'ok' | 'partial'; items: number }
   | { status: 'cooldown'; next_at: string }
 
 /** Full sync: reset every linked bank's cursor and re-pull the full 730-day
  *  window. Rate-limited server-side — a 429 resolves to a `cooldown` result
  *  (not thrown) so the caller can surface when the next full sync is available. */
 export async function backfillAll(): Promise<BackfillAllResult> {
+  const since = new Date(Date.now() - 5000).toISOString()
   const res = await postOnce('/backfill-all')
   // Outlasted the gateway timeout: the full re-pull is running server-side.
-  if (res === 'timeout') return { status: 'ok', items: 0 }
+  if (res === 'timeout') {
+    const summary = await waitForSyncLog(since, ms => new Promise(resolve => setTimeout(resolve, ms)))
+    return { status: summary.status === 'partial' ? 'partial' : 'ok', items: 0 }
+  }
   if (res.status === 429) {
     const body = (await res.json().catch(() => ({}))) as { next_at?: string }
     return { status: 'cooldown', next_at: body.next_at ?? '' }
   }
   if (!res.ok) throw new Error(`Full sync failed: HTTP ${res.status}`)
-  const body = (await res.json()) as { items?: number }
-  return { status: 'ok', items: body.items ?? 0 }
+  const body = (await res.json()) as { status?: string; items?: number }
+  return { status: body.status === 'partial' ? 'partial' : 'ok', items: body.items ?? 0 }
 }
 
 /** URL of the backend-hosted Plaid Link page, tied to this user via their access token.

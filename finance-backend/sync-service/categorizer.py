@@ -1,8 +1,9 @@
+import datetime
 import logging
 import re
 
 from supabase_client import get_supabase
-from transfers import PFC_TRANSFER
+from transfers import ONE_SIDED_DETAILS, PFC_TRANSFER, card_payment
 
 logger = logging.getLogger(__name__)
 
@@ -26,11 +27,7 @@ CATEGORY_TAG_DEFAULTS: dict[str, tuple[str, str]] = {
 _VALID_NEED_WANT = ("need", "want")
 _VALID_SPEND_PATTERN = ("fixed", "variable")
 
-#: Plaid Personal Finance Category → PocketLens category name. Daniel's
-#: signal order (2026-09-30): bank-provided category data FIRST, then
-#: merchant-level memory / learned overrides, then keyword rules, then
-#: income-by-sign, then Jev AI (which receives the bank category as prompt
-#: context). Detailed PFC is finer than primary, so it is checked first.
+#: Plaid is the fallback after explicit rules and user-taught merchant memory.
 #: Mirrors web/src/lib/categorySuggester.ts (detailMap / plaidMap) — keep in
 #: lockstep. Transfer primaries (TRANSFER_IN / TRANSFER_OUT / LOAN_PAYMENTS)
 #: are deliberately absent: transfer legs are handled by transfers.py and
@@ -38,6 +35,9 @@ _VALID_SPEND_PATTERN = ("fixed", "variable")
 #: Values are candidate names, most specific first: Simplifi's subcategory,
 #: then its top-level parent for users who don't have the subcategory.
 PLAID_DETAIL_CATEGORY_MAP: dict[str, tuple[str, ...]] = {
+    "TRAVEL_FLIGHTS": ("Airfare",),
+    "GENERAL_MERCHANDISE_ONLINE_MARKETPLACES": ("Shopping",),
+    "GENERAL_MERCHANDISE_CLOTHING_AND_ACCESSORIES": ("Shopping",),
     "FOOD_AND_DRINK_GROCERIES": ("Groceries",),
     "FOOD_AND_DRINK_RESTAURANT": ("Restaurants", "Dining & Drinks"),
     "FOOD_AND_DRINK_FAST_FOOD": ("Fast Food", "Dining & Drinks"),
@@ -125,14 +125,24 @@ def resolve_txn_tags(
 
 def load_guess_context(user_id: str) -> dict:
     """Everything needed to guess categories for one user:
-    learned merchant memory, conditional keyword rules (longest first), and the
+    learned merchant memory, conditional keyword rules, and the
     Income id."""
     sb = get_supabase()
 
-    rule_rows = sb.table('category_rules') \
-        .select('keyword, category_id, direction, min_amount, max_amount, set_reimbursement') \
-        .eq('user_id', user_id) \
-        .execute().data or []
+    # PostgREST caps result sets. A truncated merchant list would silently
+    # give Plaid precedence for a user's older choices.
+    def read_all(table, columns, order):
+        result = []
+        while True:
+            page = (sb.table(table).select(columns).eq('user_id', user_id)
+                    .order(order).range(len(result), len(result) + 999).execute().data or [])
+            result.extend(page)
+            if len(page) < 1000:
+                return result
+
+    rule_rows = read_all('category_rules', '*', 'id')
+    rule_rows = [dict(r, keyword=r.get('match_terms') or r['keyword']) for r in rule_rows
+                 if r.get('import_status', 'active') == 'active']
     # A rule needs a keyword to match on and at least one action (set a category
     # and/or flag a reimbursement). Legacy rows carry only keyword+category_id and
     # keep behaving exactly as before (direction/min/max null = "any").
@@ -141,12 +151,8 @@ def load_guess_context(user_id: str) -> dict:
         if (r.get('keyword') or '').strip()
         and (r.get('category_id') or r.get('set_reimbursement'))
     ]
-    rules.sort(key=lambda r: len(r['keyword']), reverse=True)  # specificity, not priority
 
-    mem_rows = sb.table('merchant_categories') \
-        .select('merchant_key, category_id') \
-        .eq('user_id', user_id) \
-        .execute().data or []
+    mem_rows = read_all('merchant_categories', 'merchant_key, category_id', 'merchant_key')
     memory = {r['merchant_key']: r['category_id'] for r in mem_rows}
 
     cats = sb.table('categories') \
@@ -159,6 +165,10 @@ def load_guess_context(user_id: str) -> dict:
         (c['id'] for name in INCOME_NAMES for c in top if c['name'] == name),
         next((c['id'] for c in top if c.get('kind') == 'income'), None),
     )
+    special = {c['name']: c['id'] for c in cats if c['name'] in
+               ('Transfer', 'Credit Card Payment', 'Balance Adjustment', 'Uncategorized')
+               and c.get('is_active') is False}
+    cats = active
 
     # Tag context for need_want/spend_pattern: category id -> name for the
     # static defaults, plus merchant_txn_tags memory (merchant overrides win
@@ -177,7 +187,8 @@ def load_guess_context(user_id: str) -> dict:
 
     churn = churning_ids(active)
 
-    return {'rules': rules, 'memory': memory, 'income_id': income_id,
+    return {'user_id': user_id, 'special': special, 'rules': rules,
+            'income_ids': {c['id'] for c in active if c.get('kind') == 'income' or c['name'] in INCOME_NAMES}, 'memory': memory, 'income_id': income_id,
             'churn_id': churn['root'], 'churn_fee_id': churn['annual_fees'],
             'cat_names': cat_names, 'tag_memory': tag_memory,
             'cat_ids_by_name': {c['name']: c['id'] for c in active if c.get('id')}}
@@ -224,6 +235,11 @@ def fill_txn_tags(rows: list[dict], ctx: dict) -> list[dict]:
     return rows
 
 
+def _rule_order(rule: dict):
+    keyword = rule['keyword'].strip().lower()
+    return (not bool(rule.get('import_record')), -len(keyword), not rule.get('match_account_id'), keyword, rule.get('id', ''))
+
+
 def _rule_matches(rule: dict, txn: dict) -> bool:
     """Does a conditional rule fire on this transaction? ALL present conditions
     must pass: keyword substring (required), then optionally money direction and
@@ -231,11 +247,23 @@ def _rule_matches(rule: dict, txn: dict) -> bool:
     money-in/inflow, so direction 'in' <=> amount < 0 and 'out' <=> amount > 0;
     the min/max bounds compare against ABS(amount) (inclusive). Mirrors
     web categorySuggester.ruleMatches + Swift CategorySuggester.ruleMatches."""
-    keyword = (rule.get('keyword') or '').lower()
+    keyword = (rule.get('keyword') or '').strip().lower()
     if not keyword:
         return False
-    hay = ((txn.get('merchant_name') or '') + ' ' + (txn.get('description') or '')).lower()
-    if keyword not in hay:
+    if rule.get('match_account_id') and rule['match_account_id'] != txn.get('account_id'):
+        return False
+    if rule.get('import_status', 'active') != 'active':
+        return False
+    source = rule.get('match_source', 'keyword')
+    if source == 'keyword':
+        hay = ((txn.get('merchant_name') or '') + ' ' + (txn.get('description') or '')).lower()
+        if keyword not in hay:
+            return False
+    elif source in ('statement', 'payee'):
+        hay = (txn.get('original_description') or txn.get('description') or '').lower() if source == 'statement' else _merchant_key(txn)
+        if not all(term in hay for term in keyword.split()):
+            return False
+    else:
         return False
 
     amount = txn.get('amount') or 0
@@ -282,82 +310,125 @@ def _is_card_annual_fee(txn: dict, acct_types: dict) -> bool:
     return bool(_ANNUAL_FEE.search(text))
 
 
+def skip_category(txn: dict) -> bool:
+    """These rows are already resolved, excluded, or handled by transfer matching."""
+    return bool(txn.get('category_id') or txn.get('transfer_group_id') or
+                txn.get('transaction_splits') or txn.get('hidden') or
+                txn.get('exclude_from_totals') or
+                (txn.get('plaid_category') or '').upper() in PFC_TRANSFER)
+
+
+def original_spend(txn, ctx):
+    """Match only a prior posted purchase at this merchant on this account.
+    Partial returns need an explicit refund signal and one unambiguous category."""
+    key = _merchant_key(txn)
+    day = txn.get('date') or txn.get('effective_date')
+    if not day or not txn.get('account_id') or len(key) < 3:
+        return None
+    day = datetime.date.fromisoformat(str(day)[:10])
+    start = day - datetime.timedelta(days=180)
+    if 'purchases' not in ctx and ctx.get('user_id'):
+        # Cache a bounded window per account for this sync, not one query per credit.
+        cache = ctx.setdefault('purchase_windows', {})
+        bucket = (txn['account_id'], day.year, day.month)
+        if bucket not in cache:
+            first = day.replace(day=1)
+            rows = []
+            try:
+                while True:
+                    page = (get_supabase().table('transactions')
+                            .select('date,amount,merchant_name,description,category_id,transaction_splits(id)')
+                            .eq('user_id', ctx['user_id']).eq('account_id', txn['account_id'])
+                            .gt('amount', 0).eq('pending', False).eq('hidden', False)
+                            .eq('exclude_from_totals', False).is_('transfer_group_id', 'null')
+                            .gte('date', str(first - datetime.timedelta(days=180)))
+                            .lte('date', str(first + datetime.timedelta(days=31)))
+                            .order('id').range(len(rows), len(rows)+999).execute().data or [])
+                    rows.extend(page)
+                    if len(page) < 1000:
+                        break
+            except Exception:
+                logger.exception('Purchase history unavailable for refund matching')
+                rows = []
+            cache[bucket] = rows
+        purchases = cache[bucket]
+    else:
+        purchases = ctx.get('purchases', [])
+    exact, partial = set(), set()
+    for p in purchases:
+        cid = p.get('category_id')
+        if (not cid or cid in ctx.get('income_ids', set()) or p.get('transaction_splits')
+                or p.get('account_id', txn['account_id']) != txn['account_id']
+                or _merchant_key(p) != key or not p.get('date')
+                or not str(start) <= str(p['date']) <= str(day)):
+            continue
+        diff = round(float(p['amount'])*100) + round(float(txn['amount'])*100)
+        if diff == 0:
+            exact.add(cid)
+        elif diff > 0:
+            partial.add(cid)
+    hits = exact or (partial if refund_text(txn) else set())
+    return next(iter(hits)) if len(hits) == 1 else None
+
+
+def refund_text(txn):
+    return re.search(r'\b(refund|return|reversal)\b', txn.get('description') or '', re.I)
+
+
 def apply_learned(transactions: list[dict], ctx: dict, acct_types: dict = None) -> list[dict]:
-    """On sync, auto-apply category guesses in Daniel's signal order:
-    bank-provided Plaid category (detailed → primary) → learned merchant
-    memory → conditional keyword rules → income by amount sign. Anything still
-    uncategorized falls through to the Jev AI pass, whose prompt carries the
-    bank category as context. A matched rule can set a category and/or flag
-    the row as a reimbursement (contra-expense).
-
-    Simplifi-aligned semantics mirrored here: amounts are signed (positive =
-    outflow/spend, negative = inflow); card credits/refunds are contra-
-    expenses (reimbursements), never income; linked transfer legs carry no
-    spend category at all — transfers.py excludes them from totals.
-
-    `acct_types` maps account_id (uuid) → account type, used to auto-flag credit-
-    card refunds as reimbursements (see `_is_card_refund`).
-
-    Once the user has set up Churning, fees go there ahead of every other
-    signal (a card's annual fee to Churning › Annual Fees, any other Plaid
-    BANK_FEES row to Churning): churning is excluded from spending, and the
-    user files all fees & charges under it."""
-    memory = ctx['memory']
-    rules = ctx['rules']
-    income_id = ctx['income_id']
-    cat_ids_by_name = ctx.get('cat_ids_by_name') or {}
-    churn_fee_id = ctx.get('churn_fee_id')
-    churn_id = ctx.get('churn_id')
-
+    """Apply explicit rules, then learned merchant choices, then Plaid.
+    Unresolved rows stay null for the confidence-gated AI pass and manual review.
+    A credit's sign alone cannot distinguish payroll, a transfer and a refund.
+    """
+    active = ctx.get('cat_names')
+    income_ids = ctx.get('income_ids', {ctx.get('income_id')})
+    by_name = {'Income': ctx.get('income_id'), **(ctx.get('cat_ids_by_name') or {})}
+    if by_name.get('Personal Income'):
+        by_name['Income'] = by_name['Personal Income']
+    special = ctx.get('special', {})
+    rules = sorted(ctx['rules'], key=_rule_order)
     for txn in transactions:
-        # The most specific (longest-keyword) rule whose conditions all pass wins;
-        # `rules` is pre-sorted longest-first. It drives both actions below.
-        winner = next((r for r in rules if _rule_matches(r, txn)), None)
-        card_refund = _is_card_refund(txn, acct_types)
-
-        if not txn.get('category_id'):
-            candidates = plaid_category_candidates(txn)
-            # A card refund is a contra-expense, never income — don't let a
-            # Plaid INCOME signal stamp it (it is flagged reimbursement below
-            # and surfaces for its real expense category instead).
-            if card_refund and candidates == INCOME_NAMES:
-                candidates = ()
-            plaid_name = next((n for n in candidates if cat_ids_by_name.get(n)), None)
-            key = _merchant_key(txn)
-            if churn_fee_id and _is_card_annual_fee(txn, acct_types):
-                txn['category_id'] = churn_fee_id
-            elif churn_id and (txn.get('plaid_category') or '').upper() == 'BANK_FEES':
-                txn['category_id'] = churn_id
-            elif plaid_name and cat_ids_by_name.get(plaid_name):
-                txn['category_id'] = cat_ids_by_name[plaid_name]
-            elif key and key in memory:
-                txn['category_id'] = memory[key]
-            elif winner and winner.get('category_id'):
-                txn['category_id'] = winner['category_id']
-            # positive amount = money out (spend); negative = money in (income).
-            # Plaid transfer signals are exempt: a TRANSFER_IN leg is money moved,
-            # not income — transfer detection will exclude it instead. A card
-            # refund is exempt too: it's a contra-expense, not income (flagged
-            # below), and stays uncategorized so it surfaces in the review queue.
-            elif income_id and (txn.get('amount') or 0) < 0 \
-                    and (txn.get('plaid_category') or '') not in PFC_TRANSFER \
-                    and not card_refund:
-                txn['category_id'] = income_id
-            # Guard: an outflow (amount > 0) can never be Income. Merchant
-            # memory learned from a money-in transaction (or a sloppy keyword
-            # rule) would otherwise stamp Income on later outflows from the
-            # same merchant — seen 2026-09 with Tithe.ly, StubHub and bank
-            # transfers. Leave it uncategorized so it surfaces for review.
-            if income_id and txn.get('category_id') == income_id \
-                    and (txn.get('amount') or 0) > 0:
-                txn['category_id'] = None
-
-        # Reimbursement is an orthogonal action: flag the credit so it nets its
-        # category's spend down instead of counting as income. `is_reimbursement`
-        # is user-owned, so this only ever fills it on a brand-new row (default
-        # false); the Plaid projection never touches it. A rule can flag it, and a
-        # credit-card refund is auto-flagged (the whole point of this pass).
-        if (winner and winner.get('set_reimbursement')) or card_refund:
+        if txn.get('category_id') or txn.get('transfer_group_id') or txn.get('hidden') or txn.get('transaction_splits') or txn.get('exclude_from_totals'):
+            continue
+        winner = next((r for r in rules if _rule_matches(r, txn)), {})
+        kind = (acct_types or {}).get(txn.get('account_id'))
+        payment = card_payment(txn, kind)
+        action = next((k for k,v in special.items() if v == winner.get('category_id')), None)
+        if payment or action:
+            label = 'Credit Card Payment' if payment else action
+            if label in special and not txn.get('transfer_opt_out'):
+                txn['category_id'] = special[label]
+                if label != 'Uncategorized':
+                    txn['exclude_from_totals'] = True
+            continue
+        benefit = (kind == 'credit' and (txn.get('amount') or 0) < 0
+                   and txn.get('plaid_category') == 'TRANSFER_IN'
+                   and txn.get('plaid_category_detail') not in ONE_SIDED_DETAILS
+                   and winner.get('import_record') and winner.get('category_id') in (active or {})
+                   and winner.get('category_id') not in income_ids)
+        if skip_category(txn) and not benefit:
+            continue
+        refund = bool(benefit) or _is_card_refund(txn, acct_types) or (
+            (txn.get('amount') or 0) < 0 and bool(refund_text(txn)))
+        original = original_spend(txn, ctx) if refund and not winner.get('category_id') else None
+        if winner.get('set_reimbursement') or refund:
             txn['is_reimbursement'] = True
 
+        key = _merchant_key(txn)
+        fee = ctx.get('churn_fee_id') if _is_card_annual_fee(txn, acct_types) else None
+        if not fee and txn.get('plaid_category') == 'BANK_FEES':
+            fee = ctx.get('churn_id')
+        names = plaid_category_candidates(txn) + PLAID_PRIMARY_CATEGORY_MAP.get(
+            (txn.get('plaid_category') or '').upper(), ())
+        for cid in (winner.get('category_id'), original, fee, ctx['memory'].get(key) if key else None,
+                    *(by_name.get(name) for name in names)):
+            if not cid or (active is not None and cid not in active):
+                continue
+            if cid in income_ids and (txn.get('is_reimbursement') or (txn.get('amount') or 0) >= 0):
+                continue
+            txn['category_id'] = cid
+            break
+    if any('exclude_from_totals' in t for t in transactions):
+        for t in transactions:
+            t.setdefault('exclude_from_totals', False)
     return transactions

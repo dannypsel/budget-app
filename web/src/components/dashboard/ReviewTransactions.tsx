@@ -6,25 +6,19 @@
 import { useMemo } from 'react'
 import { Link } from 'react-router-dom'
 import { useTransactionsMonth, useTransactionsRange } from '@/data/hooks'
-import { toISODate } from '@/lib/dates'
+import { LARGE_THRESHOLD, last30Days, matchesQueue, reviewLink } from '@/lib/reviewQueues'
 import { formatCurrency } from '@/lib/money'
-
-const LARGE_THRESHOLD = 1000
 
 export default function ReviewTransactions() {
   const today = useMemo(() => new Date(), [])
-  const start30 = useMemo(() => {
-    const d = new Date()
-    d.setDate(d.getDate() - 29)
-    return toISODate(d)
-  }, [])
-  const { data: last30 = [] } = useTransactionsRange(start30, toISODate(today))
+  const { start, end } = last30Days(today)
+  const { data: last30 = [] } = useTransactionsRange(start, end)
   const { data: monthTxns = [] } = useTransactionsMonth(today)
 
   const cards = useMemo(() => {
-    const unreviewed = last30.filter((t) => !t.reviewed)
-    const uncategorized = monthTxns.filter((t) => t.category_id == null && !t.exclude_from_totals)
-    const large = last30.filter((t) => Math.abs(t.amount) >= LARGE_THRESHOLD)
+    const unreviewed = last30.filter((t) => !t.hidden && !t.reviewed)
+    const uncategorized = monthTxns.filter((t) => matchesQueue(t, 'uncategorized'))
+    const large = last30.filter((t) => matchesQueue(t, 'large'))
     // Signed net in PocketLens display convention: spend shows negative.
     const net = (rows: typeof last30) => -rows.reduce((s, t) => s + t.amount, 0)
     return [
@@ -33,21 +27,21 @@ export default function ReviewTransactions() {
         title: 'Unreviewed · last 30 days',
         count: unreviewed.length,
         total: net(unreviewed),
-        to: '/transactions?quick=unreviewed',
+        to: reviewLink('unreviewed'),
       },
       {
         key: 'uncategorized',
         title: 'Uncategorized · this month',
         count: uncategorized.length,
         total: net(uncategorized),
-        to: '/transactions?quick=uncategorized',
+        to: reviewLink('uncategorized'),
       },
       {
         key: 'large',
         title: `Large amounts ($${LARGE_THRESHOLD.toLocaleString()}+) · last 30 days`,
         count: large.length,
         total: net(large),
-        to: '/transactions',
+        to: reviewLink('large'),
       },
     ]
   }, [last30, monthTxns])
@@ -57,9 +51,12 @@ export default function ReviewTransactions() {
       <div className="mb-4 flex items-center justify-between">
         <h2 className="text-xl font-medium leading-7 text-foreground">Review transactions</h2>
         <Link to="/transactions" className="text-sm font-semibold text-primary hover:underline">
-          Review all
+          View all
         </Link>
       </div>
+      <Link to="/transactions/review" className="mb-2 flex min-h-12 items-center justify-between rounded-xl bg-primary px-4 py-3 font-semibold text-primary-foreground">
+        Start review <span>{cards[0].count} left →</span>
+      </Link>
       <ul className="divide-y divide-border">
         {cards.map((c) => (
           <li key={c.key}>

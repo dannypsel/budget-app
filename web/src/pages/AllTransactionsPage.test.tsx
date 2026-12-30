@@ -1,3 +1,9 @@
+import { Documents } from '@/lib/documents'
+vi.mock('@/lib/documents', async (original) => ({
+  ...await original<typeof import('@/lib/documents')>(),
+  useDocuments: () => testDocuments,
+}))
+let testDocuments: Documents
 // Search on the Transactions page: an active query swaps the day-grouped month list
 // for server-side results (useTransactionSearch), hides the month nav, and clears back.
 // The matching SQL itself is covered by the backend integration tests (section 11).
@@ -6,17 +12,23 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
-import { expect, it, vi } from 'vitest'
+import { expect, it, vi, afterEach, beforeEach } from 'vitest'
 import AllTransactionsPage from './AllTransactionsPage'
-import { makeTxn } from '@/test/factories'
+import { makeTxn, makeCategory } from '@/test/factories'
 
+vi.mock('@/lib/auth', () => ({ useAuth: () => ({ user: { id: 'register-test' } }) }))
 vi.mock('@/data/transactions', () => ({
   uncategorizedSameMerchant: vi.fn().mockResolvedValue([]),
   SEARCH_LIMIT: 200,
 }))
 
 const monthTxn = makeTxn({ id: 'txn-month', merchant_name: 'Month Coffee' })
-const hitTxn = makeTxn({ id: 'txn-hit', merchant_name: 'Search Hit' })
+const hitTxn = makeTxn({
+  id: 'txn-hit',
+  merchant_name: 'Search Hit',
+  category_id: 'cat-1',
+  categories: makeCategory(),
+})
 const rangeTxns = [
   makeTxn({ id: 'txn-big', merchant_name: 'Big Purchase', amount: 900 }),
   makeTxn({ id: 'txn-small', merchant_name: 'Small Purchase', amount: 12 }),
@@ -71,9 +83,16 @@ vi.mock('@/data/hooks', () => ({
   useSetRecurringStatus: () => ({ mutate: vi.fn() }),
 }))
 
-vi.mock('@/data/txnExtras', () => ({
+vi.mock('@/data/txnExtras', async (orig) => ({
+  ...(await orig<typeof import('@/data/txnExtras')>()),
+  fetchAttachments: vi.fn().mockResolvedValue([]),
   fetchAttachmentCounts: vi.fn().mockResolvedValue(new Map()),
 }))
+
+beforeEach(() => { testDocuments = new Documents([], async () => {}, () => {}) })
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
 
 async function openSearch() {
   await userEvent.click(screen.getByLabelText('Show search'))
@@ -128,4 +147,58 @@ it('documents the search syntax in the Shortcuts drawer', async () => {
   expect(await screen.findByText('payee:walmart,target')).toBeInTheDocument()
   await userEvent.click(screen.getByText('is:pending'))
   expect(screen.getByLabelText('Search transactions')).toHaveValue('is:pending')
+})
+
+it('opens the transaction menu independently, excludes from each destination and uses the calendar routes', async () => {
+
+  renderPage()
+  const user = userEvent.setup()
+  await user.click(screen.getByLabelText(/More actions for Month Coffee/))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.getByText('Create a rule from this transaction')).toHaveAttribute(
+    'aria-disabled',
+    'true',
+  )
+  for (const [name, action] of [
+    ['Mark as one-time bill', 'one-time'],
+    ['Create new series', 'series'],
+    ['Link to existing series', 'link'],
+  ]) {
+    expect(screen.getByRole('menuitem', { name })).toHaveAttribute(
+      'href',
+      '/spending-plan?view=calendar&transaction=txn-month&action=' + action + '&month=2026-06',
+    )
+  }
+  const plan = screen.getByRole('menuitemcheckbox', { name: 'Spending Plan' })
+  const reports = screen.getByRole('menuitemcheckbox', { name: 'Reports' })
+  await user.click(plan)
+  expect(plan).toHaveAttribute('aria-checked', 'true')
+  expect(reports).toHaveAttribute('aria-checked', 'false')
+  await user.click(reports)
+  await user.click(plan)
+  expect(JSON.parse(testDocuments.getItem('review')!)).toMatchObject({
+    transactionPlan: [],
+    transactionReports: ['txn-month'],
+  })
+  await user.click(screen.getByText('Edit transaction'))
+  expect(await screen.findByRole('dialog')).toBeInTheDocument()
+})
+
+it('shows import and export from the toolbar menu', async () => {
+  renderPage()
+  await userEvent.click(screen.getByLabelText('More actions'))
+  expect(screen.getByRole('menuitem', { name: 'Import CSV' })).toBeEnabled()
+  expect(screen.getByRole('menuitem', { name: 'Export CSV' })).toBeEnabled()
+})
+
+it('opens the existing payee rule form for a categorized search result and cancels without saving', async () => {
+  renderPage()
+  const user = userEvent.setup()
+  await openSearch()
+  await user.type(screen.getByLabelText('Search transactions'), 'hit')
+  await user.click(await screen.findByLabelText(/More actions for Search Hit/))
+  await user.click(screen.getByRole('menuitem', { name: 'Create a rule from this transaction' }))
+  expect(screen.getByLabelText('Rule keyword')).toHaveValue('Search Hit')
+  await user.click(screen.getByRole('button', { name: 'Cancel' }))
+  expect(screen.queryByRole('dialog')).toBeNull()
 })

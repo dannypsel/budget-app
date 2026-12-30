@@ -60,7 +60,7 @@ def _wire(monkeypatch, db, *, user_id=USER, sync_calls=None):
     monkeypatch.setattr(notify, "run_notify", lambda **kw: {})
     recorded = sync_calls if sync_calls is not None else []
     monkeypatch.setattr(api, "run_sync",
-                        lambda uid: recorded.append(uid) or {"items_synced": 1})
+                        lambda uid, **kw: recorded.append(uid) or {"items_synced": 1})
 
 
 def _iso(delta_days=0):

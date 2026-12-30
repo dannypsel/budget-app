@@ -77,6 +77,16 @@ export interface Transaction {
    *  through excludedFromReports(). */
   exclude_from_reports?: boolean
   transfer_group_id: UUID | null // non-null = one leg of a linked transfer
+  transfer_reference?: {
+    source: 'Simplifi'
+    neutral?: 'Credit Card Payment'
+    group_id: UUID
+    amount: number
+    day: string
+    account: string | null
+    peer_day: string | null
+  } | null
+  transfer_peer?: { id: UUID; account: string; day: string }
   transfer_kind: 'auto' | 'manual' | 'one_sided' | null // provenance; set iff grouped
   transfer_opt_out: boolean // user said "not a transfer" — auto-detection skips it
   hidden: boolean // user-hidden: kept but not counted (exclude_from_totals follows it)
@@ -192,6 +202,7 @@ export function sumNetSpend(txns: Transaction[]): number {
 // re-summing txns client-side, so the splits+reimbursement netting rule can't drift.
 
 export interface Account {
+  transfer_alias?: string | null
   id: UUID
   plaid_account_id: string
   plaid_item_id: UUID | null
@@ -209,6 +220,7 @@ export interface Account {
   bankBalance?: number | null
   /** Σ amount of this account's pending transactions (+ = outflow). */
   pendingTotal?: number
+  pendingCount?: number
 }
 
 /** budget_limits row — an effective-dated monthly limit. `monthly_limit` of 0 means the
@@ -260,6 +272,8 @@ export interface CurrentNetWorth {
 }
 
 export interface PlaidItem {
+  reconciliation_issue?: 'empty_snapshot' | 'large_difference' | 'unknown_account' | 'interrupted' | 'failed' | 'no_accounts' | null
+  sync_issue?: 'reconnect' | 'retry' | 'preparing' | 'missing_account' | null
   id: UUID
   plaid_item_id: string
   institution_id: string | null
@@ -278,6 +292,11 @@ export interface PlaidItem {
 export type RuleDirection = 'in' | 'out'
 
 export interface CategoryRule {
+  import_record?: { account: string | null; category: string } | null
+  import_status?: 'active' | 'conflict' | 'account' | 'duplicate' | 'retired'
+  match_terms?: string | null
+  match_source?: 'keyword' | 'statement' | 'payee'
+  match_account_id?: UUID | null
   id: UUID
   keyword: string
   category_id: UUID | null
@@ -422,7 +441,7 @@ export interface DeviceToken {
 /** notifications row — a backend-generated alert (credit expiry, bonus
  *  deadline, annual fee, cancel-by). Shown in the bell inbox in TopAppBar;
  *  `data` carries deep-link context (card_id, credit_id, …). */
-export type NotificationType = 'credit_expiry' | 'bonus_deadline' | 'annual_fee' | 'cancel_by'
+export type NotificationType = 'bonus_refund' | 'credit_expiry' | 'bonus_deadline' | 'annual_fee' | 'cancel_by'
 
 export interface UserNotification {
   id: UUID
@@ -565,6 +584,7 @@ export type ChurnBonusStatus = 'in_progress' | 'completed' | 'failed'
 
 /** churn_bonuses row — a signup/retention bonus with a spend requirement. */
 export interface ChurnBonus {
+  bonus_monitors?: {account_id:UUID; start_date:string; end_date:string; target_cents:number; spend_cents:number; at_risk:boolean; late_ids:UUID[]} | null
   id: UUID
   card_id: UUID
   description: string

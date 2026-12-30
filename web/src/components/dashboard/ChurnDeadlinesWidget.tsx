@@ -1,3 +1,5 @@
+import { useReviewPrefs } from '@/lib/reviewPrefs'
+import { closedCardIds } from '@/lib/cardStatus'
 // Churning deadlines widget — the household "use now" list, compact: the five
 // nearest card deadlines (bonus spend, credit expiry, annual fee), ordered by
 // nearest deadline. Full list lives in the Churning tab.
@@ -12,9 +14,13 @@ export default function ChurnDeadlinesWidget() {
   const { data: cards = [] } = useChurnCards()
   const { data: bonuses = [] } = useAllChurnBonuses()
   const { data: credits = [] } = useAllChurnCredits()
+  const [{ closed }] = useReviewPrefs()
   const deadlines = useMemo(
-    () => buildChurnDeadlines(cards, bonuses, credits).slice(0, 5),
-    [cards, bonuses, credits],
+    () => {
+      const retired = closedCardIds(cards, closed)
+      return buildChurnDeadlines(cards, bonuses, credits).filter(d => !retired.has(d.cardId)).slice(0, 5)
+    },
+    [cards, bonuses, credits, closed],
   )
 
   return (

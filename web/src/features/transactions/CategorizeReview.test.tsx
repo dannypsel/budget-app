@@ -47,8 +47,9 @@ describe('<CategorizeReview>', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Confirm' }))
     expect(mutate).toHaveBeenCalledWith({ txn: queue[0], categoryId: 'cat-g' })
     expect(await screen.findByText('2 of 2')).toBeInTheDocument()
-    // second txn has no confident guess -> falls back to Other
-    expect(screen.getByText('Other')).toBeInTheDocument()
+    // The second transaction has no evidence for a default category.
+    expect(screen.getByText('Choose category')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Confirm' })).toBeDisabled()
   })
 
   it('skip advances without learning', async () => {

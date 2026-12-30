@@ -97,10 +97,19 @@ def _user_id_from_token(token: str) -> str:
 # stalling the single-worker event loop.
 
 
-def _refresh_user(user_id: str) -> dict:
+def _refresh_user(user_id: str, *, scheduled=False, automatic=False) -> dict:
+    from refresh_schedule import refresh
+    run = (lambda uid: _run_refresh(uid, automatic=True)) if scheduled or automatic else _run_refresh
+    result = refresh(user_id, run, scheduled=scheduled)
+    if not scheduled and result.get('status') == 'busy':
+        raise HTTPException(status_code=409, detail='Refresh already in progress')
+    return result
+
+
+def _run_refresh(user_id: str, *, automatic=False) -> dict:
     """The full manual-refresh chain, run INLINE — no BackgroundTasks.
 
-    On AWS Lambda there is no background worker and no scheduler: the whole
+    On AWS Lambda there is no background worker: the whole
     chain runs inside the Function URL invocation and the caller gets the
     summary back. Keep it under the 15-min Lambda cap — sync.py and
     reconcile.py isolate failures per item, the AI pipeline caps its Brave
@@ -114,12 +123,20 @@ def _refresh_user(user_id: str) -> dict:
     from notify import run_notify
     from reconcile import run_reconcile
 
-    sync_stats = run_sync(user_id) or {}
+    from refresh_schedule import due_banks
+    scope = {'item_ids': due_banks(user_id)} if automatic else {}
+    sync_stats = run_sync(user_id, defer_log=True, **scope) or {}
     try:
-        drift = run_reconcile(user_id) or {}
+        drift = run_reconcile(user_id, **scope) or {}
     except Exception:
         logger.exception('manual refresh: reconcile failed', extra={'user_id': user_id})
-        drift = {}
+        drift = {'failed': 1}
+    partial = bool(sync_stats.get('items_skipped') or sync_stats.get('items_failed')
+                   or drift.get('failed') or drift.get('incomplete'))
+    if sync_stats.get('_log_id'):
+        from sync import _log_end, STATS_KEYS
+        _log_end(get_supabase(), sync_stats['_log_id'], 'partial' if partial else 'success',
+                 {k: sync_stats[k] for k in STATS_KEYS})
     try:
         notify_stats = run_notify(user_ids={user_id}) or {}
     except Exception:
@@ -127,7 +144,9 @@ def _refresh_user(user_id: str) -> dict:
         notify_stats = {}
 
     return {
-        'status': 'ok',
+        'status': 'partial' if partial else 'ok',
+        'reconcile_incomplete': drift.get('incomplete', 0),
+        'reconcile_failed': drift.get('failed', 0),
         'items_synced': sync_stats.get('items_synced', 0),
         'items_skipped': sync_stats.get('items_skipped', 0),
         'items_failed': sync_stats.get('items_failed', 0),
@@ -143,15 +162,14 @@ def _refresh_user(user_id: str) -> dict:
 
 
 @app.post('/sync/trigger')
-def trigger_sync(authorization: str = Header(None)):
+def trigger_sync(authorization: str = Header(None), automatic: bool = False):
     # Clients send the user's Supabase JWT → run the whole refresh chain
-    # inline and return the summary (this is the ONLY refresh path: no
-    # scheduler, no webhooks). Supabase-auth failures surface as 401/503
+    # inline and return the summary. Supabase-auth failures surface as 401/503
     # from _user_id_from_token before anything else runs.
     if not authorization:
         raise HTTPException(status_code=401, detail='Unauthorized')
     user_id = _user_id_from_token(authorization)
-    return _refresh_user(user_id)
+    return _refresh_user(user_id, automatic=automatic)
 
 
 @app.get('/health')
@@ -431,7 +449,9 @@ def link_page():
     # POST /link/prepare to mint the Plaid Link token. OAuth banks bounce back
     # with only ?oauth_state_id=… and resume the stashed token from
     # sessionStorage; that path is handled in the shell too.
-    return _hosted_html(_LINK_HTML)
+    origins = [origin.rstrip('/') for origin in CORS_ORIGINS
+               if origin.startswith(('https://', 'http://'))]
+    return _hosted_html(_LINK_HTML.replace('__APP_ORIGINS__', json.dumps(origins)))
 
 
 @app.post('/link/prepare')
@@ -490,28 +510,14 @@ def link_prepare(authorization: str = Header(None), payload: dict = Body(default
             # Same history window as a fresh link; applies to accounts added
             # through this Update Mode session.
             transactions=LinkTokenTransactions(days_requested=730),
-            # Consent to Investments without adding it to `products`: the subscription only
-            # bills when we actually call /investments/transactions/get, i.e. for
-            # items that have a brokerage account — not every linked bank.
-            additional_consented_products=[Products('investments')],
         )
         if REDIRECT_URI:
             kwargs['redirect_uri'] = REDIRECT_URI
         try:
             link_token = client.link_token_create(LinkTokenCreateRequest(**kwargs)).to_dict()['link_token']
         except Exception:
-            # Plaid rejects the access_token — most likely the secret was
-            # rotated (new team/app under the same client_id). The item is
-            # unrecoverable; invalidate it on Plaid (best-effort) and drop the
-            # row so it stops appearing.
-            logger.warning('Update Mode link_token_create failed — item %s '
-                           'is unrecoverable (secret rotated?)', item_id, exc_info=True)
-            _plaid_item_remove(supabase, {'id': item_id, 'access_token': row['access_token'],
-                                          'plaid_client_id': row['plaid_client_id']})
-            supabase.table('plaid_items').delete().eq('id', item_id).execute()
-            return {'status': 'expired', 'detail': 'This connection can no longer be '
-                    'restored — it may have been invalidated by a Plaid credential '
-                    'change. Please link the bank again as a new connection.'}
+            logger.warning('Reconnect request failed for item %s', item_id)
+            raise HTTPException(502, 'Reconnect failed. Connection and history unchanged.') from None
         return {'status': 'ok', 'link_token': link_token, 'mode': 'update', 'item_id': item_id}
 
     # ── Normal Mode: fresh link ──────────────────────────────────────────
@@ -568,7 +574,7 @@ _LINK_HTML = """<!DOCTYPE html>
   <meta name="referrer" content="no-referrer">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Add Bank</title>
-  <style>body{font-family:-apple-system,sans-serif;text-align:center;padding:40px}</style>
+  <style>body{font-family:-apple-system,sans-serif;text-align:center;padding:20px;color:#18332f}main{max-width:440px;text-align:left;margin:8vh auto;line-height:1.5}label{display:block;font-weight:600;margin:20px 0}select,button{display:block;font:inherit;padding:12px;border:1px solid #abbab6;border-radius:10px;margin-top:6px;width:100%}button{background:#16574e;color:white;cursor:pointer}</style>
 </head>
 <body>
 <h2>Connecting…</h2>
@@ -581,38 +587,107 @@ function expired() {
     show('<h2>Session expired</h2><p>Go back to the app and tap “Add bank account” again.</p>');
 }
 
+const appOrigins = __APP_ORIGINS__;
+
+function returnToPocketLens(data) {
+    // Keep the completion result for native clients, including after OAuth.
+    sessionStorage.setItem('plaid_link_result', JSON.stringify(data));
+    for (const key of ['compare_item', 'plaid_link_token', 'plaid_access_token', 'plaid_link_mode', 'plaid_link_item_id']) {
+        sessionStorage.removeItem(key);
+    }
+    const parentTab = window.opener;
+    if (parentTab && !parentTab.closed) {
+        for (const origin of appOrigins) {
+            try { parentTab.postMessage({ type: 'PLAID_LINK_SUCCESS', data }, origin); } catch (_) {}
+        }
+        try { parentTab.focus(); } catch (_) {}
+        window.close();
+    }
+    // OAuth can detach the opener, and some browsers refuse scripted closes.
+    if (!window.closed && appOrigins.length) window.location.replace(appOrigins[0] + '/settings');
+}
+
+async function compareCards(itemId, accessToken, choices = {}, tries = 0) {
+    sessionStorage.setItem('compare_item', itemId);
+    show('<main><h2>Checking for existing cards…</h2><p>Keep this tab open while PocketLens compares purchases.</p></main>');
+    const main = document.querySelector('main');
+    function button(label, action) {
+        const b = document.createElement('button');
+        b.textContent = label;
+        b.onclick = action;
+        main.appendChild(b);
+    }
+    try {
+        const r = await fetch('/link/compare', {
+            method: 'POST', headers: {'Content-Type':'application/json'},
+            body: JSON.stringify({item_id:itemId, access_token:accessToken, choices})
+        });
+        if (r.status === 401) return expired();
+        if (!r.ok) throw new Error();
+        const result = await r.json();
+        if (result.status === 'preparing') {
+            if (tries >= 12) throw new Error();
+            return setTimeout(() => compareCards(itemId, accessToken, choices, tries+1), 2500);
+        }
+        if (result.status === 'conflict') {
+            main.innerHTML = '<h2>Check the accounts shared with PocketLens</h2><p>The selection overlaps another login or leaves some existing cards out. No cards were moved. In Settings, use the existing login’s menu to add accounts.</p>';
+            return;
+        }
+        if (result.status === 'review') {
+            main.innerHTML = '<h2>Are these existing cards?</h2><p>Choose a match to keep the card’s history and nickname, or select a separate card.</p>';
+            const selections = [];
+            for (const card of result.cards) {
+                const label = document.createElement('label');
+                label.textContent = card.label;
+                const select = document.createElement('select');
+                select.add(new Option('Choose a card…', ''));
+                for (const o of card.options) {
+                    select.add(new Option(o.label + ' — ' + o.hits + ' of ' + o.tested + ' purchases matched', o.id));
+                }
+                select.add(new Option('This is a separate card', 'new'));
+                label.appendChild(select);
+                main.appendChild(label);
+                selections.push([card.key, select]);
+            }
+            button('Continue', () => {
+                for (const [key, select] of selections) {
+                    if (!select.value) return select.focus();
+                    choices[key] = select.value;
+                }
+                compareCards(itemId, accessToken, choices);
+            });
+            return;
+        }
+        if (!result.item_id) throw new Error();
+        sessionStorage.removeItem('compare_item');
+        returnToPocketLens(result);
+    } catch (_) {
+        main.innerHTML = '<h2>Card check pending</h2><p>Retry this check before starting another bank login.</p>';
+        button('Retry comparison', () => compareCards(itemId, accessToken, choices));
+    }
+}
+
 function openPlaid(linkToken, accessToken, mode, itemId) {
     const config = {
         token: linkToken,
-        onSuccess: function(public_token, metadata) {
-            if (mode === 'update') {
-                // Update Mode: no new access_token issued — claim the orphaned item.
-                fetch('/link/claim', {
+        onSuccess: async function(public_token, metadata) {
+            const updating = mode === 'update';
+            const payload = updating ? { item_id: itemId, access_token: accessToken }
+                                     : { public_token, metadata, access_token: accessToken };
+            try {
+                const response = await fetch(updating ? '/link/claim' : '/link/exchange', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ item_id: itemId, access_token: accessToken })
-                }).then(r => r.json()).then(data => {
-                    sessionStorage.setItem('plaid_link_result', JSON.stringify(data));
-                    if (window.opener) {
-                        try { window.opener.postMessage({ type: 'PLAID_LINK_SUCCESS', data: data }, '*'); } catch(e) {}
-                    }
-                    show('<h2>✅ Reconnected ' + (data.institution || 'account') + '</h2><p>You can close this window.</p>');
+                    body: JSON.stringify(payload)
                 });
-            } else {
-                fetch('/link/exchange', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ public_token, metadata, access_token: accessToken })
-                }).then(r => r.json()).then(data => {
-                    // Persist for iOS (SafariView reads sessionStorage on dismiss) and
-                    // for the web opener window polling.
-                    sessionStorage.setItem('plaid_link_result', JSON.stringify(data));
-                    // Notify the opener window (web tab scenario).
-                    if (window.opener) {
-                        try { window.opener.postMessage({ type: 'PLAID_LINK_SUCCESS', data: data }, '*'); } catch(e) {}
-                    }
-                    show('<h2>✅ Linked ' + (data.institution || 'account') + '</h2><p>You can close this window.</p>');
-                });
+                if (response.status === 401) return expired();
+                if (!response.ok) throw new Error('Link request failed');
+                const data = await response.json();
+                if (!data?.item_id) throw new Error('Missing bank connection');
+                if (data.status === 'compare') return compareCards(data.item_id, accessToken);
+                returnToPocketLens(data);
+            } catch (_) {
+                show('<h2>Could not confirm the connection</h2><p>Check your bank connections in PocketLens before trying again.</p>');
             }
         },
         onExit: function(err) { show('<h2>Cancelled.</h2><p>You can close this window.</p>'); }
@@ -637,6 +712,7 @@ function prepare(accessToken, itemId) {
         if (r.status === 401) return expired();
         if (r.status === 503) { setTimeout(() => prepare(accessToken, itemId), 2000); return; }
         const data = await r.json().catch(() => ({}));
+        if (itemId && r.status === 502) return show('<h2>Reconnect failed</h2><p>Your connection and history are unchanged. Please try again later.</p>');
         if (!r.ok) return show('<h2>Something went wrong</h2><p>Please try again from the app.</p>');
         if (data.status === 'no_creds') {
             const onboard = '/onboard#access_token=' + encodeURIComponent(accessToken);
@@ -670,7 +746,9 @@ function prepare(accessToken, itemId) {
     }).catch(() => show('<h2>Network error</h2><p>Please try again from the app.</p>'));
 }
 
-if (OAUTH_RESUME) {
+if (!window.location.hash && sessionStorage.getItem('compare_item') && sessionStorage.getItem('plaid_access_token')) {
+    compareCards(sessionStorage.getItem('compare_item'), sessionStorage.getItem('plaid_access_token'));
+} else if (OAUTH_RESUME) {
     const linkToken = sessionStorage.getItem('plaid_link_token');
     const accessToken = sessionStorage.getItem('plaid_access_token');
     const mode = sessionStorage.getItem('plaid_link_mode') || 'normal';
@@ -686,6 +764,7 @@ if (OAUTH_RESUME) {
         // Drop the token from the address bar / this history entry right away;
         // it's captured in `accessToken` for the calls above.
         history.replaceState(null, '', window.location.pathname);
+        sessionStorage.removeItem('compare_item');
         prepare(accessToken, itemId);
     }
 }
@@ -711,7 +790,19 @@ def link_exchange(payload: dict = Body(...)):
     ).to_dict()
 
     institution = metadata.get('institution', {}) or {}
+    # Do not expose a possible duplicate to webhooks or backfill while comparing.
+    prior = supabase.table('plaid_items').select('id').eq('user_id', user_id).eq('is_active', True)
+    if institution.get('institution_id'):
+        prior = prior.eq('institution_id', institution['institution_id'])
+    existing = (supabase.table('plaid_items').select('id,user_id,is_active,link_review_pending')
+                .eq('plaid_item_id', exchange['item_id']).limit(1).execute().data)
+    if existing and (existing[0]['user_id'] != user_id or
+                     not (existing[0]['is_active'] or existing[0].get('link_review_pending'))):
+        raise HTTPException(409, 'This connection cannot be replaced')
+    pending = not existing[0]['is_active'] if existing else bool(prior.limit(1).execute().data)
     supabase.table('plaid_items').upsert({
+        'is_active': not pending,
+        'link_review_pending': pending,
         'user_id': user_id,
         'plaid_item_id': exchange['item_id'],
         'access_token': vault.encrypt(exchange['access_token']),
@@ -731,8 +822,29 @@ def link_exchange(payload: dict = Body(...)):
     return JSONResponse({
         'institution': institution.get('name', 'account'),
         'item_id': str(row['id']),
+        'status': 'compare' if pending else 'ok',
         'new_account': True,
     })
+
+
+@app.post('/link/compare')
+def compare_cards(payload: dict = Body(...)):
+    from card_relink import review
+    if not payload.get('item_id') or not isinstance(payload.get('choices', {}), dict):
+        raise HTTPException(400, 'Invalid card selection')
+    uid = _user_id_from_token(payload.get('access_token', ''))
+    db = get_supabase()
+    rows = (db.table('plaid_items').select('*').eq('user_id', uid)
+            .eq('id', payload.get('item_id')).limit(1).execute().data)
+    if not rows:
+        raise HTTPException(404, 'No such login')
+    item = rows[0]
+    if item['is_active']:
+        return {'item_id': item['id'], 'institution': item['institution_name'], 'new_account': True}
+    if not item.get('link_review_pending'):
+        raise HTTPException(409, 'This connection is inactive')
+    return review(db, uid, item, get_plaid_for_item(db, item), vault.decrypt(item['access_token']),
+                  payload.get('choices') or {})
 
 
 @app.post('/link/claim')
@@ -938,18 +1050,7 @@ def request_backfill_all(authorization: str = Header(None)):
 
 @app.delete('/items/{item_id}')
 def delete_item(item_id: str, authorization: str = Header(None)):
-    """Unlink a Plaid item: call Plaid item/remove, delete all associated
-    transactions and accounts, then mark the item inactive.
-
-    Deletes in dependency order:
-      1. transactions  (FK → account_id)
-      2. accounts      (FK → item_id)
-      3. plaid_items   (soft-delete: is_active = False)
-
-    Plaid's item/remove is called first so the access token is invalidated on
-    their side before we touch our data. A Plaid-side error is logged but not
-    fatal — we still clean up locally so the user's UI reflects the removal.
-    """
+    """Stop syncing and retain the ledger, including all user edits."""
     user_id = _user_id_from_token(authorization)
     supabase = get_supabase()
 
@@ -972,25 +1073,8 @@ def delete_item(item_id: str, authorization: str = Header(None)):
     # 1. Tell Plaid to invalidate the access token (best-effort — see helper).
     _plaid_item_remove(supabase, item)
 
-    # 2. Fetch the account IDs for this item (need them for the transactions delete).
-    account_rows = (
-        supabase.table('accounts')
-        .select('id')
-        .eq('plaid_item_id', item_id)
-        .execute()
-        .data
-    )
-    account_ids = [r['id'] for r in account_rows]
-
-    # 3. Delete all transactions belonging to this item's accounts.
-    if account_ids:
-        supabase.table('transactions').delete().in_('account_id', account_ids).execute()
-
-    # 4. Delete the accounts themselves.
-    supabase.table('accounts').delete().eq('plaid_item_id', item_id).execute()
-
-    # 5. Soft-delete the item so it no longer appears in any active-item queries.
     supabase.table('plaid_items').update({'is_active': False}).eq('id', item_id).execute()
+    supabase.table('accounts').update({'is_active': False}).eq('plaid_item_id', item_id).execute()
 
     # 6. Evict cached Plaid client for this client_id so stale credentials
     #    aren't reused if the same client_id is later paired with a new secret.
@@ -998,11 +1082,10 @@ def delete_item(item_id: str, authorization: str = Header(None)):
         invalidate_credentials_cache(item['plaid_client_id'])
 
     logger.info(
-        'item deleted',
+        'item disconnected',
         extra={
             'item_id': item_id,
             'user_id': user_id,
-            'accounts_deleted': len(account_ids),
         },
     )
     return {'status': 'ok'}

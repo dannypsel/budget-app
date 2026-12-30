@@ -1,39 +1,33 @@
 // Simplifi's "Show balance" preference: account balances either include pending
 // transactions (Simplifi's default, INCLUDE_PENDING) or show the bank-reported
-// figure. Stored per device.
+// figure. Saved per user.
 
+import { useDocuments, type Documents } from './documents'
 import { useSyncExternalStore } from 'react'
 import { isLiabilityType } from '@/types/domain'
 
 export type BalanceMode = 'include-pending' | 'bank'
 
-const KEY = 'pocketlens.balanceMode'
+const KEY = 'balance'
 const listeners = new Set<() => void>()
 
-export function getBalanceMode(): BalanceMode {
-  try {
-    return localStorage.getItem(KEY) === 'bank' ? 'bank' : 'include-pending'
-  } catch {
-    return 'include-pending'
-  }
+export function getBalanceMode(docs: Documents): BalanceMode {
+  return docs.getItem(KEY) === JSON.stringify('bank') ? 'bank' : 'include-pending'
 }
 
-export function setBalanceMode(mode: BalanceMode): void {
-  try {
-    localStorage.setItem(KEY, mode)
-  } catch {
-    // Storage blocked — the mode still applies until reload.
-  }
+export function setBalanceMode(docs: Documents, mode: BalanceMode): void {
+  docs.setItem(KEY, JSON.stringify(mode))
   listeners.forEach((l) => l())
 }
 
 export function useBalanceMode(): BalanceMode {
+  const docs = useDocuments()
   return useSyncExternalStore(
     (cb) => {
       listeners.add(cb)
       return () => listeners.delete(cb)
     },
-    getBalanceMode,
+    () => getBalanceMode(docs),
     () => 'include-pending',
   )
 }

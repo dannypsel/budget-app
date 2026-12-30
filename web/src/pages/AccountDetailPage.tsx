@@ -1,3 +1,4 @@
+import { useReviewPrefs } from '@/lib/reviewPrefs'
 // Account detail — Supabase-backed. Mirrors iOS AccountDetailView.swift.
 // Shows: header card (balance + type editor + delete), then a day-grouped
 // transaction list for this account.
@@ -49,8 +50,10 @@ export default function AccountDetailPage() {
   const navigate = useNavigate()
   const { accountId } = useParams<{ accountId: string }>()
   const id = (accountId ?? '') as UUID
+  const [prefs]=useReviewPrefs()
+  const terms=prefs.accountTerms?.[id]
 
-  const { data: accounts, isLoading: accountsLoading } = useAccountsWithBalance()
+  const { data: accounts, isLoading: accountsLoading } = useAccountsWithBalance(true)
   const { data: latestBalance } = useLatestBalance(id)
   const { data: transactions = [], isLoading: txnsLoading } = useTransactionsByAccount(id)
   const { data: churnCards = [] } = useChurnCards()
@@ -59,7 +62,7 @@ export default function AccountDetailPage() {
   const deleteAccount = useDeleteAccount()
 
   const [selectedType, setSelectedType] = useState<string | null>(null)
-  const [confirmOpen, setConfirmOpen] = useState(false)
+  const [confirmOpen, setConfirmOpen] = useState(()=>new URLSearchParams(window.location.search).get('review')==='delete')
 
   const account = accounts?.find((a) => a.id === id) ?? null
 
@@ -154,11 +157,12 @@ export default function AccountDetailPage() {
 
           {account.pendingTotal != null && Math.abs(account.pendingTotal) > 0.005 && account.bankBalance != null && (
             <p className="text-xs text-muted-foreground">
-              {account.currentBalance !== account.bankBalance
+              {prefs.bankIncludesPending?.includes(id)?'Pending already included in reported balance · no adjustment':account.currentBalance !== account.bankBalance
                 ? `Includes ${formatCurrency(Math.abs(account.pendingTotal))} pending · bank balance ${formatCurrency(account.bankBalance)}`
                 : `${formatCurrency(Math.abs(account.pendingTotal))} pending not included`}
             </p>
           )}
+          {terms && <p className="text-sm">{terms.apr!=null&&'APR '+terms.apr+'% · '}{terms.noLimit?'No preset limit':terms.limit!=null?'Limit '+formatCurrency(terms.limit,account.currency):'No recorded limit'}</p>}
           {availableDiffers && available != null && (
             <p className="text-xs text-muted-foreground">
               Available · {formatCurrency(available)}

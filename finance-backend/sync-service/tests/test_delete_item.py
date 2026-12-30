@@ -3,8 +3,7 @@
 Guards the two bugs that made unlinking a bank a 500:
   * get_plaid_for_item must be imported into api — else the Plaid item_remove
     call NameErrors, is swallowed, and the token is never invalidated.
-  * accounts/transactions must be deleted by the real FK column
-    accounts.plaid_item_id, not a non-existent accounts.item_id.
+  * disconnect retains accounts and transaction history.
 """
 import api
 import plaid_client
@@ -60,9 +59,9 @@ def test_delete_item_invalidates_plaid_and_scopes_cleanup(monkeypatch):
     assert result == {"status": "ok"}
     # Bug A: Plaid item_remove actually ran with the decrypted token.
     assert remover.removed == "access-tok"
-    # Bug B: only this item's accounts/transactions removed, by plaid_item_id.
-    assert {r["id"] for r in db.rows("accounts")} == {"acc-other"}
-    assert {r["id"] for r in db.rows("transactions")} == {"txn-other"}
+    assert {r["id"] for r in db.rows("accounts") if r["is_active"]} == {"acc-other"}
+    assert len(db.rows("accounts")) == 3
+    assert len(db.rows("transactions")) == 3
     # Item soft-deleted; the unrelated item untouched.
     assert db.one("plaid_items", id=ITEM)["is_active"] is False
     assert db.one("plaid_items", id="item-other")["is_active"] is True
@@ -106,3 +105,25 @@ def test_delete_account_removes_every_plaid_item_then_deletes_user(monkeypatch):
     assert sorted(remover.removed) == ["access-tok", "tok2"]
     # And only then was the auth user deleted (cascade removes the DB rows).
     assert db.auth.deleted == USER
+
+
+def test_reconnect_failure_never_removes_item(monkeypatch):
+    import pytest
+    db = _db()
+    monkeypatch.setattr(api, "get_supabase", lambda: db)
+    monkeypatch.setattr(api, "_user_id_from_token", lambda auth: USER)
+    monkeypatch.setattr(api, "credentials_for_user", lambda *_: {"plaid_client_id": None})
+    monkeypatch.setattr(vault, "decrypt", lambda tok: tok)
+    requests = []
+
+    class Reject:
+        def link_token_create(self, req):
+            requests.append(req.to_dict())
+            raise RuntimeError("rejected")
+
+    monkeypatch.setattr(api, "get_plaid_for_creds", lambda _: Reject())
+    monkeypatch.setattr(api, "_plaid_item_remove", lambda *_: pytest.fail("revoked"))
+    with pytest.raises(api.HTTPException) as err:
+        api.link_prepare("bearer", {"item_id": ITEM})
+    assert err.value.status_code == 502 and not requests[0].get("additional_consented_products")
+    assert db.one("plaid_items", id=ITEM)["is_active"]

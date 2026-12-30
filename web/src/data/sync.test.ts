@@ -16,7 +16,7 @@ vi.mock('@/lib/supabase', () => ({
 }))
 vi.mock('@/data/backend', () => ({ warm: vi.fn().mockResolvedValue(undefined) }))
 
-import { __runSyncForTest, triggerSync } from './sync'
+import { __runSyncForTest, triggerSync, backfillAll } from './sync'
 
 const noSleep = () => Promise.resolve()
 const row = (status: string, added = 0) => [
@@ -31,6 +31,21 @@ describe('triggerSync', () => {
     vi.stubGlobal('fetch', fetchMock)
   })
   afterEach(() => vi.unstubAllGlobals())
+
+  it('reports an incomplete history check for all sync paths', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ reconcile_incomplete: 1 }))
+    await expect(__runSyncForTest(noSleep)).resolves.toMatchObject({ status: 'partial' })
+    fetchMock.mockResolvedValueOnce(Response.json({ status: 'partial' }))
+    await expect(backfillAll()).resolves.toMatchObject({ status: 'partial' })
+    fetchMock.mockRejectedValueOnce(new TypeError('timeout'))
+    logRows.push(row('partial'))
+    await expect(backfillAll()).resolves.toMatchObject({ status: 'partial' })
+  })
+
+  it('flags partial refreshes even when HTTP succeeds', async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ status: 'ok', items_failed: 1 }), { status: 200 }))
+    await expect(__runSyncForTest(noSleep)).resolves.toMatchObject({ status: 'partial' })
+  })
 
   it('POSTs once and returns the inline summary', async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ status: 'ok', items_synced: 5, transactions_added: 3 }), { status: 200 }))

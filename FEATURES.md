@@ -77,8 +77,8 @@ see [CHANGES.md](./CHANGES.md) for what was removed vs upstream.)
 - Signup bonuses: description, spend required, spend window
   (defaults to card opened date → deadline), bonus value, status
   (in progress / completed / failed). Live progress bar measuring qualifying
-  spend on the linked account inside the window, with remaining amount and
-  days left.
+  spend on the linked account inside the window. Progress, remaining amounts and
+  target status include active pending purchases and refunds.
 - Card credits (airline, streaming, etc.): name, amount, frequency
   (annual / semiannual / monthly), reset date, notes — plus **automatic
   usage detection**: configure merchant keywords + expected amount and the

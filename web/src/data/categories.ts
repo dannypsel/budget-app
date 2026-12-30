@@ -93,7 +93,9 @@ export async function reorderCategories(ordered: Category[]): Promise<void> {
 export async function fetchRules(): Promise<CategoryRule[]> {
   const { data, error } = await supabase.from('category_rules').select('*')
   if (error) throw error
-  return (data ?? []) as CategoryRule[]
+  return ((data ?? []) as CategoryRule[])
+    .filter(r => r.import_status !== 'retired')
+    .map(r => ({ ...r, keyword: r.match_terms ?? r.keyword }))
 }
 
 /** A rule to create. Conditions default to "any" and no reimbursement, so a plain
@@ -131,6 +133,7 @@ export async function addRule(input: NewRule, opts: { log?: boolean } = {}): Pro
 
 /** Patch for updating an existing category rule — same fields as NewRule. */
 export interface RulePatch {
+  imported?: boolean
   keyword?: string
   categoryId?: UUID | null
   direction?: RuleDirection | null
@@ -143,7 +146,7 @@ export interface RulePatch {
  *  not reversible through the undo feed). */
 export async function updateRule(id: UUID, patch: RulePatch): Promise<void> {
   const column: Record<string, unknown> = {}
-  if (patch.keyword !== undefined) column.keyword = patch.keyword
+  if (patch.keyword !== undefined) column[patch.imported ? 'match_terms' : 'keyword'] = patch.keyword
   if (patch.categoryId !== undefined) column.category_id = patch.categoryId
   if (patch.direction !== undefined) column.direction = patch.direction
   if (patch.minAmount !== undefined) column.min_amount = patch.minAmount
@@ -157,10 +160,10 @@ export async function updateRule(id: UUID, patch: RulePatch): Promise<void> {
 export async function deleteRule(id: UUID, opts: { log?: boolean } = {}): Promise<void> {  // Capture keyword+category before the row is gone so the entry can re-create it on undo.
   const { data: existing } = opts.log === false
     ? { data: null }
-    : await supabase.from('category_rules').select('keyword, category_id').eq('id', id).single()
+    : await supabase.from('category_rules').select('keyword, category_id, match_source').eq('id', id).single()
   const { error } = await supabase.from('category_rules').delete().eq('id', id)
   if (error) throw error
-  if (opts.log !== false && existing) {
+  if (opts.log !== false && existing && existing.match_source === 'keyword') {
     const r = existing as { keyword: string; category_id: UUID | null }
     if (r.category_id) void logDeleteRule(r.keyword, r.category_id)
   }

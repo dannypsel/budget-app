@@ -45,6 +45,23 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BACKEND_DIR="$REPO_ROOT/finance-backend/sync-service"
 WEB_DIR="$REPO_ROOT/web"
 
+# `main` is the single source of truth for production. A release branch, stale
+# checkout, detached worktree, or dirty tree must never be deployed directly.
+git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+  || fail "Deployment must run from a Git checkout."
+BRANCH="$(git -C "$REPO_ROOT" symbolic-ref --quiet --short HEAD || true)"
+[ "$BRANCH" = "main" ] \
+  || fail "Deploy only from main (current branch: ${BRANCH:-detached}). Merge the release to main first."
+git -C "$REPO_ROOT" fetch --quiet origin main:refs/remotes/origin/main \
+  || fail "Could not refresh origin/main. Refusing to deploy a possibly stale checkout."
+HEAD_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+MAIN_SHA="$(git -C "$REPO_ROOT" rev-parse refs/remotes/origin/main)"
+[ "$HEAD_SHA" = "$MAIN_SHA" ] \
+  || fail "Local main is not the latest pushed origin/main. Push/merge the release and update this checkout first."
+[ -z "$(git -C "$REPO_ROOT" status --porcelain)" ] \
+  || fail "Working tree is dirty. Commit and push the reviewed changes to main before deploying."
+echo "Deployment source: main @ ${HEAD_SHA:0:12} (matches origin/main; clean tree)"
+
 # The backend worker owns the Lambda contract: lambda_handler.py exposing
 # `handler` (Mangum adapter), and a Dockerfile based on the Lambda python image
 # with CMD ["lambda_handler.handler"]. Refuse to deploy a half-finished image.

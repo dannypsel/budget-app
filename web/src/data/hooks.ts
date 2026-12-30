@@ -1,3 +1,4 @@
+import { closedCardIds } from '@/lib/cardStatus'
 // React Query hooks over our Supabase data modules. Separate key namespace ('sb') from
 // Keep's original int-id queryKeys.
 
@@ -6,6 +7,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { triggerSync, describeSyncSummary, backfillAll, type BackfillAllResult } from './sync'
 import * as txns from './transactions'
+import { autoCategorize } from './aiCategorize'
 import * as accts from './accounts'
 import * as cats from './categories'
 import * as sep from './separateAccounts'
@@ -24,6 +26,7 @@ import * as balanceHistoryApi from './balanceHistory'
 import type { TxnTagPatch } from './txnTags'
 import { fetchPlaidItems, deleteItem as deletePlaidItem } from './plaidItems'
 import { toISODate } from '@/lib/dates'
+import { useReviewPrefs } from '@/lib/reviewPrefs'
 import { useBalanceMode } from '@/lib/balancePref'
 import type {
   BillInsert,
@@ -123,7 +126,10 @@ export function useUpsertCategory() {
   return useMutation({
     mutationFn: (cat: Partial<Category> & { name: string; color: string; icon: string }) =>
       cats.upsertCategory(cat),
-    onSuccess: () => qc.invalidateQueries({ queryKey: sbKeys.categories }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: sbKeys.categories })
+      qc.invalidateQueries({ queryKey: ['sb', 'transactions', 'churning'] })
+    },
   })
 }
 
@@ -288,11 +294,13 @@ export function useTransactionsByAccount(accountId: UUID) {
   })
 }
 
-export function useAccountsWithBalance() {
+export function useAccountsWithBalance(includeInactive = false) {
   const mode = useBalanceMode()
+  const [prefs] = useReviewPrefs()
+  const included = prefs.bankIncludesPending ?? []
   return useQuery({
-    queryKey: [...sbKeys.accountsWithBalance, mode] as const,
-    queryFn: () => accts.fetchAccountsWithLatestBalance(mode),
+    queryKey: [...sbKeys.accountsWithBalance, mode, included, includeInactive] as const,
+    queryFn: () => accts.fetchAccountsWithLatestBalance(mode, included, includeInactive),
   })
 }
 export function useAccounts() {
@@ -487,6 +495,7 @@ export function useDeletePlaidItem() {
   return useMutation({
     mutationFn: (itemId: string) => deletePlaidItem(itemId),
     onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['plaid-credentials'] })
       qc.invalidateQueries({ queryKey: sbKeys.plaidItems })
       qc.invalidateQueries({ queryKey: sbKeys.accounts })
       qc.invalidateQueries({ queryKey: ['sb', 'transactions'] })
@@ -505,9 +514,11 @@ const SYNC_REFRESH_DELAYS_MS = [3_000, 8_000]
 
 /** Everything a Plaid sync can change. */
 function invalidateAfterSync(qc: ReturnType<typeof useQueryClient>) {
+  qc.invalidateQueries({ queryKey: ['sb','churning'] })
   qc.invalidateQueries({ queryKey: sbKeys.accounts })
   qc.invalidateQueries({ queryKey: ['sb', 'transactions'] })
   qc.invalidateQueries({ queryKey: sbKeys.plaidItems })
+  qc.invalidateQueries({ queryKey: sbKeys.notifications })
 }
 
 export function useTriggerSync() {
@@ -517,17 +528,21 @@ export function useTriggerSync() {
   useEffect(() => () => timers.current.forEach(clearTimeout), [])
 
   return useMutation({
-    mutationFn: triggerSync,
+    mutationFn: () => triggerSync(),
     // The mutation resolves when the sync is complete, so invalidate right
     // away and surface the returned summary; the delayed invalidations above
     // stay as a safety net for a slow/older backend.
     onSuccess: (summary) => {
-      toast.success(describeSyncSummary(summary))
+      if (summary.status === 'partial') toast.warning(describeSyncSummary(summary))
+      else toast.success(describeSyncSummary(summary))
       invalidateAfterSync(qc)
       const refresh = () => invalidateAfterSync(qc)
       timers.current = SYNC_REFRESH_DELAYS_MS.map((ms) => setTimeout(refresh, ms))
     },
-    onError: (e) => toast.error(e instanceof Error ? e.message : 'Sync failed'),
+    onError: (e) => {
+      invalidateAfterSync(qc)
+      toast.error(e instanceof Error ? e.message : 'Sync failed')
+    },
   })
 }
 
@@ -562,8 +577,9 @@ export function useAutoSyncOnLogin(userId: string | null) {
     if (decidedFor.current !== userId) {
       decidedFor.current = userId
       if (isSyncStale(items)) {
-        triggerSync()
-          .then(() => {
+        triggerSync(true)
+          .then((summary) => {
+            if (summary?.status === 'partial') toast.warning(describeSyncSummary(summary))
             // The sync already ran inline; invalidate right away and keep the
             // delayed passes as a safety net for a slow/older backend.
             invalidateAfterSync(qc)
@@ -600,7 +616,8 @@ export function useBackfillAll() {
         toast.info(`Full sync ran recently. Next one available ${when}.`)
         return
       }
-      toast.success('Full sync started — re-importing history may take a few minutes.')
+      if (res.status === 'partial') toast.warning(describeSyncSummary(res))
+      else toast.success('Full sync completed.')
       // Flip is_syncing right away so the in-progress poll (usePlaidItems) starts.
       qc.invalidateQueries({ queryKey: sbKeys.plaidItems })
       const refresh = () => {
@@ -827,7 +844,12 @@ export function useBulkCategorizeMerchant() {
 export function useAutoCategorizeUncategorized() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: () => txns.autoCategorizeUncategorized(),
+    mutationFn: async () => {
+      const count = await txns.autoCategorizeUncategorized()
+      const stats = await autoCategorize().catch(() => null)
+      if (!stats) return count
+      return count + stats.rules_applied + stats.from_cache + stats.ai_applied
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['sb', 'transactions'] })
       qc.invalidateQueries({ queryKey: sbKeys.budgetLimits })
@@ -860,7 +882,18 @@ function invalidateNotifications(qc: ReturnType<typeof useQueryClient>) {
 
 /** All of the caller's notifications, newest first. */
 export function useNotifications() {
-  return useQuery({ queryKey: sbKeys.notifications, queryFn: notificationsApi.fetchNotifications })
+  const [{ closed }] = useReviewPrefs()
+  const cards = useQuery({ queryKey: sbKeys.churnCards, queryFn: churningApi.fetchChurnCards, enabled: closed.length > 0 })
+  const retired = closedCardIds(cards.data || [], closed)
+  return useQuery({
+    queryKey: sbKeys.notifications,
+    queryFn: notificationsApi.fetchNotifications,
+    refetchInterval: 60_000,
+    select: rows => rows.filter(row => {
+      const id = row.data?.card_id
+      return typeof id !== 'string' || !closed.length || (!!cards.data && !retired.has(id))
+    }),
+  })
 }
 
 /** Unread count for the bell badge, derived from the notifications list (one query). */
@@ -1138,7 +1171,7 @@ export function useBonusQualifyingSpend(
   annualFee?: number | string | null,
 ) {
   return useQuery({
-    queryKey: ['sb', 'churning', 'qualifyingSpend', accountId, startDate, endDate, annualFee] as const,
+    queryKey: ['sb', 'transactions', 'churning', 'qualifyingSpend', accountId, startDate, endDate, annualFee] as const,
     queryFn: () =>
       churningApi.fetchQualifyingSpend({
         accountId: accountId!,
@@ -1155,7 +1188,7 @@ export function useBonusQualifyingSpend(
  *  used" list with one query per distinct linked account. */
 export function useBonusesQualifyingSpend(windows: churningApi.QualifyingWindow[]) {
   return useQuery({
-    queryKey: ['sb', 'churning', 'qualifyingSpendBatch', windows] as const,
+    queryKey: ['sb', 'transactions', 'churning', 'qualifyingSpendBatch', windows] as const,
     queryFn: () => churningApi.fetchQualifyingSpendBatch(windows),
     enabled: windows.length > 0,
   })
@@ -1292,5 +1325,13 @@ export function useSetTxnTags() {
       txnTagsApi.setTxnTags(txn, patch),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['sb', 'transactions'] }),
     onError: (e) => toast.error(e instanceof Error ? e.message : 'Could not update tags'),
+  })
+}
+
+export function useCardAccounts(enabled = true) {
+  return useQuery({
+    queryKey: [...sbKeys.accounts, 'cardLinks'],
+    queryFn: churningApi.fetchCardAccounts,
+    enabled,
   })
 }

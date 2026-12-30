@@ -25,7 +25,7 @@ vi.mock('@/data/hooks', () => {
     isPending: false,
   })
   return {
-    useAccounts: query([]),
+    useCardAccounts: query([]),
     useBonusQualifyingSpend: () => ({ data: 0 }),
     useChurnBonuses: query([]),
     useChurnCard: () => ({ data: null, isLoading: false }),

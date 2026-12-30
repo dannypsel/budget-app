@@ -438,11 +438,11 @@ def test_notify_bonus_deadline_with_remaining_spend():
     stats = notify.run_notify(supabase=sb, today=TODAY)
     assert stats["notifications"] == 1
     row = sb.one("notifications", type="bonus_deadline")
-    # 4000 − 3000 = 1000 remaining: refund ignored (inflow), excluded ignored,
+    # 4000 − 3000 + 200 = 1200 remaining: refund included, excluded ignored,
     # pre-window spend ignored.
     assert row["dedup_key"] == "bonus:bonus-1:2026-10-05"
-    assert "$1,000.00" in row["body"]
-    assert row["data"]["remaining"] == 1000.00
+    assert "$1,200.00" in row["body"]
+    assert row["data"]["remaining"] == 1200.00
 
 
 @pytest.mark.parametrize("kw", [
@@ -621,3 +621,34 @@ def test_no_card_credits_category_means_no_update():
     sb.table.return_value.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = []
     file_card_credits(sb, "u1", {"t1"})
     sb.table.return_value.update.assert_not_called()
+
+
+def test_imported_fine_hotels_descriptor_respects_amount_and_custom_keywords():
+    rule = {'credit_name': 'Fine Hotels + Resorts / Hotel Collection Credit',
+            'detect_merchant_keywords': ['hotel credit reimbursement']}
+    txn = {'amount': -300, 'description': 'Platinum Hotel Credit'}
+    assert credit_detector.txn_matches_credit(rule, txn)
+    assert not credit_detector.txn_matches_credit(dict(rule, detect_amount=100), txn)
+    assert not credit_detector.txn_matches_credit(dict(rule, detect_merchant_keywords=['custom']), txn)
+    assert not credit_detector.txn_matches_credit(rule, dict(txn, amount=300))
+
+
+def test_closed_accounts_pause_detection_and_all_reminders_until_reopened():
+    due = "2026-09-28"
+    sb = _sb(cards=[_card(annual_fee_date=due, cancel_by_date=due),
+                    _card("card-2", "acct-2", last4="1234")],
+             credits=[_credit(reset_date=due), _credit("credit-2", "card-2")],
+             bonuses=[_bonus(spend_by_date=due)],
+             txns=[_txn("t1"), _txn("t2", "acct-2")])
+    sb.tables["closed_card_accounts"] = [
+        {"user_id": USER, "account_id": "acct-1"},
+        {"user_id": "other", "account_id": "acct-2"},
+    ]
+    assert credit_detector.detect_credit_usage(sb, USER, TODAY)["checked"] == 1
+    assert sb.one("churn_credits", id="credit-1")["used_amount"] == 0
+    assert sb.one("churn_credits", id="credit-2")["used_amount"] == 20
+    assert notify.run_notify(supabase=sb, today=TODAY)["notifications"] == 0
+    sb.tables["closed_card_accounts"] = []
+    assert notify.run_notify(supabase=sb, today=TODAY)["notifications"] == 4
+    assert credit_detector.detect_credit_usage(sb, USER, TODAY)["checked"] == 2
+    assert sb.one("churn_credits", id="credit-1")["used_amount"] == 20

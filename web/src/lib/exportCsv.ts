@@ -5,6 +5,7 @@
 // export→edit→import round-trips.
 
 import type { Transaction, UUID } from '@/types/domain'
+import { transferLabel } from './transferRoute'
 import { displayName } from '@/types/domain'
 
 /** RFC-4180 field escaping: wrap in double quotes and double any internal quote when the
@@ -32,7 +33,8 @@ export function transactionsToCsv(
   const rows = txns.map((t) => [
     t.effective_date,
     displayName(t),
-    t.categories?.name ?? '',
+    t.transfer_group_id && (t.transfer_peer || t.transfer_reference || t.transfer_kind === 'manual')
+      ? transferLabel(t) : t.categories?.name ?? '',
     (-t.amount).toFixed(2),
     accountsById?.get(t.account_id)?.name ?? '',
     t.notes ?? '',

@@ -36,6 +36,7 @@ from categorizer import apply_learned, fill_txn_tags, load_guess_context
 from plaid_client import get_plaid_for_item
 from supabase_client import get_supabase, now_iso
 from sync import (
+    is_local_transaction_id, promote_postings, posting_flags,
     PLAID_OWNED,
     _acquire_item_lock,
     _finalize_user,
@@ -80,13 +81,18 @@ def _fetch_db_rows(supabase, account_ids) -> list:
         # it, so unordered .range() pages can skip/duplicate rows across the
         # separate requests.
         page = supabase.table('transactions') \
-            .select('plaid_transaction_id, ' + ', '.join(PLAID_OWNED)
+            .select('id, account_id, hidden, user_flag, plaid_transaction_id, ' + ', '.join(PLAID_OWNED)
                     + ', transfer_group_id, transfer_kind') \
             .in_('account_id', account_ids) \
             .order('plaid_transaction_id') \
             .range(start, start + DB_PAGE - 1) \
             .execute().data
-        rows.extend(page)
+        # Only provider IDs belong in the diff. Manual entries and statement
+        # imports live alongside downloaded rows on linked accounts, but a
+        # snapshot must never delete them or promote them as pending matches.
+        # Advance by the raw page even when every row on it is local.
+        rows.extend(row for row in page
+                    if not is_local_transaction_id(row['plaid_transaction_id']))
         if len(page) < DB_PAGE:
             return rows
         start += DB_PAGE
@@ -95,6 +101,11 @@ def _fetch_db_rows(supabase, account_ids) -> list:
 def _differs(db_row, want) -> bool:
     for key, val in want.items():
         have = db_row.get(key)
+        # Older rows predate statement text. Don't issue thousands of
+        # individual updates just to populate this optional display field.
+        # An actual correction still writes the entire Plaid projection.
+        if key == 'original_description' and have is None:
+            continue
         if key == 'amount':
             # Cents compare — DB is decimal(12,2), Plaid floats can carry
             # sub-cent precision; raw != would flag those rows nightly forever.
@@ -151,7 +162,7 @@ def _reconcile_item_locked(plaid, supabase, item, ctx, user_id, token) -> dict:
     acct_types = {a['id']: a.get('type') for a in accounts if a['is_active']}
     inactive_pids = {a['plaid_account_id'] for a in accounts if not a['is_active']}
     if not acct_map:
-        return drift
+        return dict(drift, issue='no_accounts')
 
     # DB first, Plaid second: a row inserted concurrently mid-run then shows up
     # in the snapshot but not our read → "missing" → ON CONFLICT no-op. The
@@ -160,10 +171,17 @@ def _reconcile_item_locked(plaid, supabase, item, ctx, user_id, token) -> dict:
                  for r in _fetch_db_rows(supabase, list(acct_map.values()))}
     snapshot = _fetch_plaid_snapshot(plaid, access_token)
 
+    pending = {pid: row for pid, row in db_by_pid.items() if row.get('pending') and not row.get('hidden') and pid not in snapshot}
+    promoted, review, ambiguous = promote_postings(
+        supabase, acct_map, {pid: t for pid, t in snapshot.items() if pid not in db_by_pid},
+        set(pending), pending)
+    for ref in set(promoted.values()) | ambiguous:
+        db_by_pid.pop(ref, None)
+
     # ── missing: in Plaid, not in DB ─────────────────────────────────
     missing, unknown_accts = [], set()
     for pid, txn in snapshot.items():
-        if pid in db_by_pid:
+        if pid in db_by_pid or pid in promoted:
             continue
         acct_uuid = acct_map.get(txn['account_id'])
         if acct_uuid is None:
@@ -176,9 +194,11 @@ def _reconcile_item_locked(plaid, supabase, item, ctx, user_id, token) -> dict:
             'account_id': acct_uuid,
             'category_id': None,
             'is_reimbursement': False,
+            **posting_flags(pid, review),
             **plaid_txn_fields(txn),
         })
     if unknown_accts:
+        drift['issue'] = 'unknown_account'
         # sync.py owns account creation and runs right before us on the cron;
         # one aggregated warning per run, not one per transaction.
         logger.warning('snapshot txns on unmapped accounts, skipping', extra={
@@ -225,12 +245,13 @@ def _reconcile_item_locked(plaid, supabase, item, ctx, user_id, token) -> dict:
 
     # ── stale: in DB, gone from Plaid (guarded — deletes are irreversible
     #    for user-owned columns, so absence alone isn't trusted) ───────
-    stale_ids = [pid for pid in db_by_pid if pid not in snapshot]
+    stale_ids = [pid for pid, row in db_by_pid.items() if pid not in snapshot
+                 and not (row.get('hidden') and row.get('pending'))]
     if stale_ids and not snapshot:
         logger.error('empty Plaid snapshot but DB has rows — refusing stale delete',
                      extra={'db_rows': len(db_by_pid),
                             'institution': item.get('institution_name')})
-        return drift
+        return dict(drift, issue='empty_snapshot')
     # Anomaly cap on the RAW divergence — how many DB rows the snapshot failed to
     # account for, measured BEFORE the window-floor filter below. A truncated or
     # partial replay drops a whole slice of the window at once; when the dropped
@@ -245,7 +266,7 @@ def _reconcile_item_locked(plaid, supabase, item, ctx, user_id, token) -> dict:
             logger.error('stale delete over anomaly cap — refusing (truncated replay?)',
                          extra={'stale': len(stale_ids), 'cap': cap,
                                 'institution': item.get('institution_name')})
-            return drift
+            return dict(drift, issue='large_difference')
     if stale_ids:
         # Window floor: the snapshot only proves absence within the window
         # Plaid actually replayed. Rows older than its oldest transaction may
@@ -256,7 +277,7 @@ def _reconcile_item_locked(plaid, supabase, item, ctx, user_id, token) -> dict:
         if not _still_owner(supabase, item['id'], token):
             logger.warning('item lock stolen mid-reconcile — skipping stale delete',
                            extra={'institution': item.get('institution_name')})
-            return drift
+            return dict(drift, issue='interrupted')
         # Deleting a transfer leg orphans its partner — unlink those groups so
         # the survivor re-pairs on the finalize pass (same as sync's removed path).
         linked = {db_by_pid[pid].get('transfer_group_id') for pid in stale_ids}
@@ -268,7 +289,19 @@ def _reconcile_item_locked(plaid, supabase, item, ctx, user_id, token) -> dict:
     return drift
 
 
-def run_reconcile(user_id: str = None) -> dict:
+def _save_issue(db, item, issue):
+    if item.get('reconciliation_issue') == issue:
+        return True
+    try:
+        db.table('plaid_items').update({'reconciliation_issue': issue}).eq(
+            'user_id', item['user_id']).eq('id', item['id']).eq('is_syncing', False).execute()
+        return True
+    except Exception:
+        logger.exception('Could not save bank history check status')
+        return False
+
+
+def run_reconcile(user_id: str = None, *, item_ids=None) -> dict:
     """Reconcile every active item (or one user's). Heals drift, re-runs the
     per-user finalize pass for users whose data changed, and returns totals."""
     supabase = get_supabase()
@@ -277,9 +310,12 @@ def run_reconcile(user_id: str = None) -> dict:
     if user_id:
         q = q.eq('user_id', user_id)
     items = q.execute().data
+    if item_ids is not None:
+        items = [item for item in items if item["id"] in item_ids]
 
     totals = {k: 0 for k in DRIFT_KEYS}
     drifted_users = set()
+    incomplete = 0
     failed = 0
     ctx_by_user = {}
     for item in items:
@@ -293,6 +329,7 @@ def run_reconcile(user_id: str = None) -> dict:
             drift = reconcile_item(plaid, supabase, item, ctx_by_user[uid], uid)
         except Exception:
             failed += 1
+            _save_issue(supabase, item, 'failed')
             # Partial heals may have landed before the exception — finalize the
             # user anyway so healed rows get paired and totals refreshed.
             drifted_users.add(uid)
@@ -301,7 +338,17 @@ def run_reconcile(user_id: str = None) -> dict:
                 'plaid_item_id': item.get('plaid_item_id'), 'user_id': uid,
             })
             continue
-        if drift and any(drift.values()):
+        if drift is None:
+            # Another refresh owns the bank. Never override its status.
+            incomplete += 1
+            continue
+        issue = drift.pop('issue', None)
+        if issue:
+            incomplete += 1
+            logger.warning('Bank history check incomplete (%s)', issue)
+        if issue != 'interrupted' and not _save_issue(supabase, item, issue):
+            failed += 1
+        if any(drift.values()):
             drifted_users.add(uid)
             for k in DRIFT_KEYS:
                 totals[k] += drift[k]
@@ -321,10 +368,14 @@ def run_reconcile(user_id: str = None) -> dict:
             failed += 1
             logger.exception('reconcile finalize failed', extra={'user_id': uid})
 
+    if incomplete:
+        totals['incomplete'] = incomplete
     if any(totals.values()) or failed:
-        logger.warning('reconcile complete', extra={**totals, 'failed_items': failed})
+        logger.warning('reconcile incomplete' if incomplete or failed else 'reconcile complete', extra={**totals, 'failed_items': failed})
     else:
         logger.info('reconcile complete, no drift', extra=totals)
+    if failed:
+        totals["failed"] = failed
     return totals
 
 

@@ -10,6 +10,16 @@ scripts/local-dev.sh).
 """
 from mangum import Mangum
 
-from api import app
+from api import app, _refresh_user
+from refresh_schedule import opted_in_user
 
-handler = Mangum(app)
+_http = Mangum(app)
+
+
+def handler(event, context):
+    # Strict envelope excludes HTTP requests, even if their body is this JSON.
+    # Neither the event nor any caller-supplied field can select a household.
+    if event == {"operation": "scheduled-refresh"}:
+        uid = opted_in_user()
+        return _refresh_user(uid, scheduled=True) if uid else {"status": "disabled"}
+    return _http(event, context)

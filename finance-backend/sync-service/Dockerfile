@@ -22,5 +22,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . ${LAMBDA_TASK_ROOT}
+# Lambda runs as an unprivileged user even when the build checkout is private.
+RUN chmod a+rX "${LAMBDA_TASK_ROOT}" && chmod -R a+rX "${LAMBDA_TASK_ROOT}/ai_categorize" && chmod a+r "${LAMBDA_TASK_ROOT}"/*.py
 
 CMD ["lambda_handler.handler"]

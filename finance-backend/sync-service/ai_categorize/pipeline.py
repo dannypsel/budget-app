@@ -1,9 +1,7 @@
 """AI categorization pipeline.
 
 Order (rules always win — deterministic, free, user-taught):
-  1. categorizer.apply_learned on the candidate dicts (merchant memory +
-     conditional keyword rules + income-by-sign). Only category_id fills are
-     persisted — user-owned flags (is_reimbursement) are left alone.
+  1. Explicit rules, merchant memory and Plaid metadata.
   2. ai_category_cache lookup by normalized merchant key (repeat merchants
      never re-call the model).
   3. Jev (or the configured provider) Choice-classifies the remainder over
@@ -27,8 +25,15 @@ from ai_categorize.providers import (
     classify_concurrent,
     get_provider,
 )
-from categorizer import _merchant_key, apply_learned, load_guess_context, resolve_txn_tags
+from categorizer import (
+    _merchant_key,
+    apply_learned,
+    load_guess_context,
+    resolve_txn_tags,
+    skip_category,
+)
 from envutil import _env_float, _env_int
+from transfers import card_payment
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +120,7 @@ def _profile_prefs(supabase, user_id: str) -> dict:
         prof = rows[0] if rows else {}
     except Exception:
         logger.exception("ai pipeline: failed to load profile prefs", extra={"user_id": user_id})
-        prof = {}
+        return {"enabled": False, "provider": "off", "threshold": 1.0}
     threshold = prof.get("ai_confidence_threshold")
     if threshold is None:
         threshold = os.environ.get("AI_CONFIDENCE_THRESHOLD")
@@ -162,13 +167,20 @@ def _active_categories(supabase, user_id: str) -> list[dict]:
         return []
 
 
+def _cache_meets_threshold(hit: dict, threshold: float) -> bool:
+    try:
+        return threshold <= float(hit.get("confidence")) <= 1
+    except (TypeError, ValueError):
+        return False
+
+
 def _income_on_outflow(txn: dict, category_id: str, income_ids: set) -> bool:
     """The standing rule (commit 8286b37): an outflow is never Income. The
     merchant cache is keyed by merchant alone, so a verdict learned from a
     money-in row (a Venmo payout) must not stamp Income on that merchant's
     payments."""
     try:
-        return category_id in income_ids and float(txn.get("amount") or 0) > 0
+        return category_id in income_ids and (txn.get("is_reimbursement") or float(txn.get("amount") or 0) >= 0)
     except (TypeError, ValueError):
         return False
 
@@ -189,25 +201,34 @@ def _uncategorized_txns(supabase, user_id: str, limit: int) -> tuple[list[dict],
         return [], {}
     acct_types = {a["id"]: a.get("type") for a in accounts}
     try:
-        rows = (
-            supabase.table("transactions")
-            .select(
-                "id, account_id, date, amount, merchant_name, description, "
-                "plaid_category, plaid_category_detail, category_id"
+        # Filter before counting toward the provider budget. Otherwise a
+        # page of transfers or split parents can starve older purchases.
+        rows = []
+        offset = 0
+        page_size = min(limit, 1000)
+        while len(rows) < limit:
+            page = (
+                supabase.table("transactions")
+                .select(
+                    "id, account_id, date, amount, merchant_name, description, original_description, "
+                    "plaid_category, plaid_category_detail, category_id, is_reimbursement, "
+                    "hidden, exclude_from_totals, transfer_group_id, transfer_opt_out, transaction_splits(id)"
+                )
+                .in_("account_id", account_ids)
+                .is_("category_id", "null")
+                .eq("pending", False)
+                .is_("transfer_group_id", "null")
+                .order("date", desc=True).order("id")
+                .range(offset, offset + page_size - 1).execute().data or []
             )
-            .in_("account_id", account_ids)
-            .is_("category_id", "null")
-            .eq("pending", False)
-            .order("date", desc=True)
-            .limit(limit)
-            .execute()
-            .data
-            or []
-        )
+            rows.extend(t for t in page if not skip_category(t))
+            if len(page) < page_size:
+                break
+            offset += len(page)
     except Exception:
         logger.exception("ai pipeline: failed to load transactions", extra={"user_id": user_id})
         return [], acct_types
-    return rows, acct_types
+    return rows[:limit], acct_types
 
 
 def _state_text(txn: dict, enrichment: str | None = None) -> str:
@@ -224,9 +245,7 @@ def _state_text(txn: dict, enrichment: str | None = None) -> str:
         f"Description: {desc or '(none)'}",
         f"Amount: {amt} {direction}",
     ]
-    # Bank-provided category first: the bank knows the merchant's MCC-level
-    # classification (e.g. Amex saying a merchant is a restaurant). This is
-    # the strongest signal after the user's own merchant memory.
+    # Unmapped Plaid metadata can still help the model.
     bank_cat = txn.get("plaid_category") or ""
     bank_detail = txn.get("plaid_category_detail") or ""
     if bank_cat or bank_detail:
@@ -332,19 +351,31 @@ def _apply_verdict(
         "ai_confidence": confidence,
         "ai_source": source,
     }
+    if txn.get("is_reimbursement"):
+        verdict_patch["is_reimbursement"] = True
+    if txn.get("exclude_from_totals"):
+        verdict_patch["exclude_from_totals"] = True
     patch = dict(verdict_patch)
     if need_want is not None:
         patch["need_want"] = need_want
     if spend_pattern is not None:
         patch["spend_pattern"] = spend_pattern
+    def write_if_blank(fields):
+        # A manual edit can arrive while the provider is working. Only count
+        # (and cache) an actual write, including on the compatibility retry.
+        result = (supabase.table("transactions").update(fields)
+                  .eq("id", txn["id"]).is_("category_id", "null")
+                  .is_("transfer_group_id", "null").execute())
+        return bool(result.data)
+
     try:
-        supabase.table("transactions").update(patch).eq("id", txn["id"]).execute()
+        return write_if_blank(patch)
     except Exception:
         logger.exception(
             "ai pipeline: tagged verdict failed; retrying with verdict alone",
             extra={"user_id": (tag_ctx or {}).get("user_id")},
         )
-        supabase.table("transactions").update(verdict_patch).eq("id", txn["id"]).execute()
+        return write_if_blank(verdict_patch)
 
 
 def run_ai_categorization(supabase, user_id: str) -> dict:
@@ -369,14 +400,8 @@ def run_ai_categorization(supabase, user_id: str) -> dict:
 
 def _run(supabase, user_id: str, stats: dict) -> dict:
     prefs = _profile_prefs(supabase, user_id)
-    if not prefs["enabled"]:
-        stats["status"] = "disabled"
-        return stats
-
     provider_name = prefs["provider"]
-    if (provider_name or "").strip().lower() in ("", "off", "none", "disabled"):
-        stats["status"] = "disabled"
-        return stats
+    enabled = prefs["enabled"] and (provider_name or "").strip().lower() not in ("", "off", "none", "disabled")
     threshold = prefs["threshold"]
 
     categories = _active_categories(supabase, user_id)
@@ -384,7 +409,7 @@ def _run(supabase, user_id: str, stats: dict) -> dict:
         stats["status"] = "no_categories"
         return stats
     cat_ids = {c["id"] for c in categories}
-    income_ids = {c["id"] for c in categories if c.get("kind") == "income"}
+    income_ids = {c["id"] for c in categories if c.get("kind") == "income" or c["name"] == "Income"}
     # One-line hints shown to the classifier alongside each category name.
     # Measured +2pts on a 200-transaction held-out eval (2026-10-01); the
     # verdict still comes back as the category id, so this is display-only.
@@ -410,15 +435,19 @@ def _run(supabase, user_id: str, stats: dict) -> dict:
     apply_learned(txns, ctx, acct_types)
     for txn in txns:
         if txn.get("category_id"):
-            stats["rules_applied"] += 1
             try:
-                _apply_verdict(supabase, txn, txn["category_id"], 1.0, "rules", tag_ctx)
+                if _apply_verdict(supabase, txn, txn["category_id"], 1.0, "rules", tag_ctx):
+                    stats["rules_applied"] += 1
             except Exception:
                 logger.exception(
                     "ai pipeline: failed to persist rule verdict", extra={"user_id": user_id}
                 )
                 stats["errors"] += 1
-    remaining = [t for t in txns if not t.get("category_id")]
+    remaining = [t for t in txns if not t.get("category_id") and not card_payment(t, acct_types.get(t["account_id"]))]
+    if not enabled:
+        stats["status"] = "disabled"
+        stats["needs_review"] = len(remaining)
+        return stats
     if not remaining:
         stats["status"] = "ok"
         return stats
@@ -433,18 +462,19 @@ def _run(supabase, user_id: str, stats: dict) -> dict:
         if (
             hit
             and hit.get("category_id") in cat_ids
+            and _cache_meets_threshold(hit, threshold)
             and not _income_on_outflow(txn, hit["category_id"], income_ids)
         ):
-            stats["from_cache"] += 1
             try:
-                _apply_verdict(
+                if _apply_verdict(
                     supabase,
                     txn,
                     hit["category_id"],
                     float(hit.get("confidence") or 0.0),
                     f"cache:{hit.get('source') or 'jev'}",
                     tag_ctx,
-                )
+                ):
+                    stats["from_cache"] += 1
             except Exception:
                 logger.exception(
                     "ai pipeline: failed to persist cache verdict", extra={"user_id": user_id}
@@ -469,7 +499,7 @@ def _run(supabase, user_id: str, stats: dict) -> dict:
         return stats
     assert provider is not None  # 'off' handled above
     def choices_for(t: dict) -> list:
-        return outflow_choices if float(t.get("amount") or 0) > 0 else cat_choices
+        return outflow_choices if t.get("is_reimbursement") or float(t.get("amount") or 0) >= 0 else cat_choices
 
     items = [(t["id"], _state_text(t), choices_for(t)) for t in still]
     verdicts = classify_concurrent(provider, items)
@@ -508,12 +538,13 @@ def _run(supabase, user_id: str, stats: dict) -> dict:
         if (
             cid
             and cid in cat_ids
-            and verdict.confidence >= threshold
+            and threshold <= verdict.confidence <= 1
             and not _income_on_outflow(txn, cid, income_ids)
         ):
-            stats["ai_applied"] += 1
             try:
-                _apply_verdict(supabase, txn, cid, verdict.confidence, provider.name, tag_ctx)
+                if not _apply_verdict(supabase, txn, cid, verdict.confidence, provider.name, tag_ctx):
+                    continue
+                stats["ai_applied"] += 1
                 key = _merchant_key(txn)
                 if key:
                     _cache_store(supabase, user_id, key, cid, verdict.confidence, provider.name)

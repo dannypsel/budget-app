@@ -42,18 +42,21 @@ vi.mock('@/lib/supabase', () => {
     select: () => txns,
     is: () => txns,
     eq: () => txns,
+    gt: record('gt'),
     gte: record('gte'),
     lte: record('lte'),
     order: () => txns,
     range: () => Promise.resolve({ data: queryRows, error: null }),
     update: (patch: { category_id?: unknown; is_reimbursement?: unknown }) => ({
+      is() { return this },
+      eq() { return this },
       in: (_col: string, ids: string[]) => {
         updateCalls.push({
           categoryId: patch.category_id,
           isReimbursement: patch.is_reimbursement,
           ids,
         })
-        return Promise.resolve({ error: null })
+        return {select: () => Promise.resolve({ data: ids.map(id => ({id})), error: null }),eq() {return this}}
       },
     }),
   }
@@ -64,7 +67,7 @@ vi.mock('@/lib/supabase', () => {
   }
   return {
     supabase: {
-      from: (table: string) => (table === 'merchant_categories' ? merchantCategories : txns),
+      from: (table: string) => table === 'accounts' ? { select: () => Promise.resolve({data:[], error:null}) } : (table === 'merchant_categories' ? merchantCategories : txns),
     },
   }
 })
@@ -203,7 +206,7 @@ describe('autoCategorizeUncategorized — batched per-category writes', () => {
     expect(updateCalls).toHaveLength(0)
   })
 
-  it('applies reimbursement in its own pass, and counts a reimbursed txn as handled', async () => {
+  it('applies reimbursement atomically with its category, and counts a reimbursed txn as handled', async () => {
     queryRows = [
       makeTxn({ id: 't-1' }), // Rent + reimbursement (the Ved Rao case)
       makeTxn({ id: 't-2' }), // plain category
@@ -217,7 +220,8 @@ describe('autoCategorizeUncategorized — batched per-category writes', () => {
     const applied = await autoCategorizeUncategorized()
 
     expect(applied).toBe(2)
-    // Two category updates + one reimbursement update.
+    expect(updateCalls).toHaveLength(2)
+    expect(updateCalls.find(c => c.isReimbursement)?.categoryId).toBe('cat-rent')
     const reimb = updateCalls.filter((c) => c.isReimbursement === true)
     expect(reimb).toHaveLength(1)
     expect(reimb[0].ids).toEqual(['t-1'])

@@ -175,9 +175,11 @@ def test_rules_verdict_merchant_memory_overrides_default(sb_ctx):
     assert txn["spend_pattern"] == "fixed"
 
 
-def test_unknown_category_leaves_tags_null_but_verdict_applies(sb_ctx):
-    # A rule points at a category id with no row in categories (deleted or
-    # inactive): the verdict still applies, the tags stay null, nothing raises.
+def test_unknown_category_cannot_apply_from_memory(sb_ctx, monkeypatch):
+    monkeypatch.setattr("ai_categorize.pipeline.get_provider", lambda _: None)
+    monkeypatch.setattr("ai_categorize.pipeline._profile_prefs", lambda *_: {
+        "enabled": False, "provider": "off", "threshold": .7,
+    })
     sb = sb_ctx(
         _sb(
             transactions=[_txn("t1", "MYSTERY SHOP")],
@@ -187,9 +189,9 @@ def test_unknown_category_leaves_tags_null_but_verdict_applies(sb_ctx):
         )
     )
     stats = run_ai_categorization(sb, USER)
-    assert stats["rules_applied"] == 1
+    assert stats["rules_applied"] == 0
     txn = sb.tables["transactions"][0]
-    assert txn["category_id"] == "cat-gone"
+    assert txn["category_id"] is None
     assert txn.get("need_want") is None
     assert txn.get("spend_pattern") is None
 

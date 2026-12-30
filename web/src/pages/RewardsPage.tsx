@@ -1,3 +1,5 @@
+import { useReviewPrefs } from '@/lib/reviewPrefs'
+import { closedCardIds } from '@/lib/cardStatus'
 // Rewards — merged Points + Card Credits. Annual fees, 5/24, and bonus
 // deadlines stay in Churning; this page is the hero for credits that still
 // need spending, plus the minimal manual points balances.
@@ -37,7 +39,7 @@ import { formatShortDate } from '@/lib/dates'
 import { cn } from '@/lib/utils'
 import * as disc from '@/data/discretionary'
 import * as churnApi from '@/data/churning'
-import { sbKeys } from '@/data/hooks'
+import { sbKeys, useChurnCards } from '@/data/hooks'
 import type { RewardPoints, RewardPointsInsert, UUID } from '@/types/domain'
 
 const iconBtn =
@@ -55,10 +57,18 @@ export default function RewardsPage() {
     queryKey: ['sb', 'rewards', 'points'],
     queryFn: disc.fetchRewardPoints,
   })
-  const { data: credits = [], isLoading: creditsLoading } = useQuery({
+  const { data: saved = [], isLoading: loadingRules } = useQuery({
     queryKey: sbKeys.allChurnCredits,
     queryFn: () => churnApi.fetchAllChurnCredits(),
   })
+
+  const [{ closed }] = useReviewPrefs()
+  const cards = useChurnCards()
+  const creditsLoading = loadingRules || cards.isLoading
+  const credits = useMemo(() => {
+    const retired = closedCardIds(cards.data || [], closed)
+    return saved.filter(c => !retired.has(c.card_id))
+  }, [saved, cards.data, closed])
 
   const [filter, setFilter] = useState<CreditListFilter>('needs')
   const [pointDialog, setPointDialog] = useState<{ point: RewardPoints | null } | null>(null)
@@ -308,10 +318,10 @@ export default function RewardsPage() {
 
 // ─── Points dialogs ─────────────────────────────────────────────────────────
 
-function PointDialog({ point, onClose }: { point: RewardPoints | null; onClose: () => void }) {
+export function PointDialog({ point, onClose, initialHolder, initialProgram }: { point: RewardPoints | null; onClose: () => void; initialHolder?:string; initialProgram?:string }) {
   const queryClient = useQueryClient()
-  const [program, setProgram] = useState(point?.program ?? '')
-  const [holder, setHolder] = useState(point?.holder ?? '')
+  const [program, setProgram] = useState(point?.program ?? initialProgram ?? '')
+  const [holder, setHolder] = useState(point?.holder ?? initialHolder ?? '')
   const [balance, setBalance] = useState(point ? String(Math.round(Number(point.balance))) : '')
 
   const save = useMutation({
@@ -330,12 +340,12 @@ function PointDialog({ point, onClose }: { point: RewardPoints | null; onClose: 
     onError: (e) => toast.error(e instanceof Error ? e.message : 'Could not save points'),
   })
 
-  const bal = Number.parseInt(balance, 10)
+  const bal = /^\d+$/.test(balance.trim()) ? Number(balance) : NaN
   const valid = program.trim().length > 0 && holder.trim().length > 0 && Number.isInteger(bal) && bal >= 0
 
   return (
     <Dialog open onOpenChange={(o) => !save.isPending && !o && onClose()}>
-      <DialogContent className="sm:max-w-sm">
+      <DialogContent aria-describedby={undefined} className="sm:max-w-sm">
         <DialogHeader>
           <DialogTitle>{point ? 'Edit points' : 'Add points'}</DialogTitle>
         </DialogHeader>

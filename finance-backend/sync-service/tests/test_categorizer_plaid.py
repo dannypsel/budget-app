@@ -1,7 +1,4 @@
-"""Plaid-first classification order (Daniel's rule, 2026-09-30):
-bank-provided Plaid PFC (detailed → primary) → merchant memory → keyword
-rules → income by sign. Transfer signals never map to a category."""
-
+"""Explicit rules before learned merchant choices before Plaid."""
 from categorizer import apply_learned, plaid_category_name
 
 CTX = {
@@ -20,13 +17,19 @@ CTX = {
 }
 
 
-def test_plaid_detail_beats_memory_and_rules():
+def test_explicit_rule_beats_memory_and_plaid_detail():
     txns = [{
         "merchant_name": "Starbucks", "description": "", "amount": 6.0,
         "plaid_category": "FOOD_AND_DRINK",
         "plaid_category_detail": "FOOD_AND_DRINK_GROCERIES",
     }]
     apply_learned(txns, CTX)
+    assert txns[0]["category_id"] == "cat-shopping"
+    txns[0]["category_id"] = None
+    apply_learned(txns, dict(CTX, rules=[]))
+    assert txns[0]["category_id"] == "cat-dining"
+    txns[0]["category_id"] = None
+    apply_learned(txns, dict(CTX, rules=[], memory={}))
     assert txns[0]["category_id"] == "cat-groceries"
 
 
@@ -39,14 +42,14 @@ def test_plaid_primary_used_when_no_detail_match():
     assert txns[0]["category_id"] == "cat-travel"
 
 
-def test_memory_wins_when_plaid_unmapped():
+def test_rule_wins_when_plaid_unmapped():
     txns = [{
         "merchant_name": "Starbucks", "description": "", "amount": 6.0,
         "plaid_category": "GENERAL_MERCHANDISE",
         "plaid_category_detail": "GENERAL_MERCHANDISE_SUPERSTORES",
     }]
     apply_learned(txns, CTX)
-    assert txns[0]["category_id"] == "cat-dining"
+    assert txns[0]["category_id"] == "cat-shopping"
 
 
 def test_transfer_signals_never_map():
@@ -81,6 +84,43 @@ def test_plaid_income_for_money_in():
     apply_learned(txns, CTX)
     assert txns[0]["category_id"] == "cat-income"
 
+
+def test_statement_terms_and_account_scope_cannot_be_broadened():
+    rule = dict(keyword='coffee market', match_source='statement', match_account_id='card',
+                category_id='cat-shopping')
+    rows = [dict(account_id='card', original_description='MARKET * COFFEE'),
+            dict(account_id='other', original_description='coffee market'),
+            dict(account_id='card', original_description='Coffee', merchant_name='Coffee Market')]
+    apply_learned(rows, dict(CTX, rules=[rule]))
+    assert [t.get('category_id') for t in rows] == ['cat-shopping', None, None]
+
+
+def test_original_charge_outranks_merchant_memory_and_partial_requires_evidence():
+    purchase = dict(date='2026-10-10', account_id='card', merchant_name='Store',
+                    amount=50, category_id='original')
+    refund = dict(date='2026-11-01', account_id='card', merchant_name='Store', amount=-50)
+    ctx = dict(CTX, purchases=[purchase, dict(purchase, account_id='other', category_id='wrong')],
+               memory={'store': 'learned'})
+    rows = [refund, dict(refund, amount=-15, description='Refund'),
+            dict(refund, amount=-10), dict(refund, date='2026-03-01')]
+    apply_learned(rows, ctx, {'card': 'credit'})
+    assert [r['category_id'] for r in rows] == ['original', 'original', 'learned', 'learned']
+    assert all(r['is_reimbursement'] for r in rows)
+
+
+def test_imported_card_benefit_and_real_payment_take_different_paths():
+    rules = [dict(keyword='flexible business credit', match_source='statement',
+                  import_record={'category': 'Dining'}, category_id='food'),
+             dict(keyword='credit', category_id='wrong', import_status='conflict')]
+    ctx = dict(CTX, rules=rules, cat_names={'food': 'Dining', 'wrong': 'Other'},
+               special={'Credit Card Payment': 'payment'})
+    rows = [dict(account_id='card', description=name, amount=-50, plaid_category='TRANSFER_IN')
+            for name in ['FLEXIBLE BUSINESS CREDIT', 'AUTOMATIC PAYMENT - THANK', 'Other Credit']]
+    apply_learned(rows, ctx, {'card': 'credit'})
+    assert rows[0]['category_id'] == 'food' and rows[0]['is_reimbursement']
+    assert rows[1]['category_id'] == 'payment' and rows[1]['exclude_from_totals']
+    assert not rows[1].get('is_reimbursement')
+    assert not rows[2].get('category_id')
 
 # ── Simplifi subcategories first, top-level parent as fallback ──────────────
 

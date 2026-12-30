@@ -38,6 +38,7 @@ the RPC too (test_integration.py pins it; test_transfers.py pins this file).
 """
 import datetime
 import logging
+import re
 import uuid
 
 logger = logging.getLogger('sync')
@@ -76,8 +77,8 @@ WINDOW_DAYS = 5
 # have long since posted. full=True (backfill) scans all history.
 LOOKBACK_DAYS = 30
 
-_COLS = ('id, account_id, amount, effective_date, description, plaid_category, '
-         'plaid_category_detail, transfer_group_id, transfer_kind')
+_COLS = ('id, account_id, amount, effective_date, description, merchant_name, is_reimbursement, plaid_category, '
+         'plaid_category_detail, transfer_group_id, transfer_kind, transfer_reference, iso_currency_code')
 
 # PostgREST caps a response at 1000 rows by default, so a single .execute()
 # silently drops everything past the first 1000 — a user with >1000 unlinked
@@ -98,6 +99,24 @@ def _fetch_paged(make_query):
         if len(page) < _PAGE:
             return rows
         offset += _PAGE
+
+
+def card_payment(row, account_type):
+    """Direction and account type matter. A utility bill and a card refund
+    can both contain 'payment' without being a card payoff."""
+    if row.get('transfer_opt_out'):
+        return False
+    amount = float(row.get('amount') or 0)
+    detail = row.get('plaid_category_detail') == 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT'
+    names = [str(row.get(field) or '').strip().upper() for field in ('description', 'merchant_name')]
+    if account_type == 'credit' and amount < 0:
+        return detail or any(re.fullmatch(
+            r'(?:(?:AUTOMATIC|AUTOPAY|MOBILE|ONLINE) PAYMENT *-? *THANK(?: YOU)?|PAYMENT THANK YOU-MOBILE)', n
+        ) for n in names)
+    if account_type == 'depository' and amount > 0:
+        return detail or any(re.fullmatch(r'AMEX EPAYMENT(?: ACH PMT.*)?|CHASE CREDIT CRD', n)
+                             for n in names)
+    return False
 
 
 def _is_pfc_transfer(row) -> bool:
@@ -203,9 +222,26 @@ def detect_transfers(supabase, user_id, lookback_days=LOOKBACK_DAYS,
     marking new one-sided legs, and old ones can be linked from the web UI."""
     rows = _fetch_matchable(supabase, user_id, lookback_days, full)
 
-    acct_rows = supabase.table('accounts').select('id, type') \
+    acct_rows = supabase.table('accounts').select('id, type, name, mask, transfer_alias') \
         .eq('user_id', user_id).execute().data or []
     acct_type = {a['id']: a['type'] for a in acct_rows}
+
+    names = {a['id']: {label.strip().casefold() for label in (
+        a.get('name'), a.get('transfer_alias'),
+        f"{a.get('name')} {a.get('mask')}" if a.get('mask') else None
+    ) if label} for a in acct_rows}
+
+    def compatible(row, other):
+        ref = row.get('transfer_reference') or {}
+        if (not ref.get('account') or ref.get('group_id') != row.get('transfer_group_id')
+                or ref.get('day') != row['effective_date']
+                or str(ref.get('source')) != 'Simplifi' or ref.get('amount') != row['amount']):
+            return True
+        return ref['account'].strip().casefold() in names.get(other['account_id'], set())
+
+    payments = {r['id'] for r in rows if card_payment(r, acct_type.get(r['account_id']))}
+    # A refund is not a candidate even if its amount equals a checking debit.
+    rows = [r for r in rows if not r.get('is_reimbursement') or r['id'] in payments]
 
     # Cash-category (Wealthfront bucket) moves are internal to one account and
     # never a real cross-account leg — keep them out of pair candidacy so a
@@ -221,6 +257,8 @@ def detect_transfers(supabase, user_id, lookback_days=LOOKBACK_DAYS,
 
     used = set()
     links = []
+    proposals = []
+    incoming_ranks = {}
     for out in outs:
         if out['id'] in used:
             continue
@@ -228,25 +266,49 @@ def detect_transfers(supabase, user_id, lookback_days=LOOKBACK_DAYS,
         for c in ins_by_cents.get(_cents(out['amount']), []):
             if c['id'] in used or c['account_id'] == out['account_id']:
                 continue
+            if (out.get('iso_currency_code') and c.get('iso_currency_code')
+                    and out['iso_currency_code'] != c['iso_currency_code']):
+                continue
+            if not compatible(out, c) or not compatible(c, out):
+                continue
             if abs(float(c['amount']) + float(out['amount'])) >= EPS:
                 continue
             dd = _days_apart(out, c)
             if dd > WINDOW_DAYS:
                 continue
             # High-confidence gate: only auto-link with a Plaid transfer signal.
-            if not (_is_pfc_transfer(out) or _is_pfc_transfer(c)):
+            payment = out['id'] in payments or c['id'] in payments
+            if payment and (acct_type.get(out['account_id']) != 'depository'
+                            or acct_type.get(c['account_id']) != 'credit'):
+                continue
+            # A merchant purchase cannot fund another card, and a P2P
+            # withdrawal is not evidence that a coincident card credit is its peer.
+            if acct_type.get(out['account_id']) == 'credit' and not _is_pfc_transfer(out):
+                continue
+            if payment and not all(r['id'] in payments or _is_pfc_transfer(r)
+                                   or not r.get('plaid_category') for r in (out, c)):
+                continue
+            if not (payment or _is_pfc_transfer(out) or _is_pfc_transfer(c)):
                 continue
             # A credit-card payment's inflow leg lands on the card: prefer a
             # credit-account candidate when either leg says LOAN_PAYMENTS.
             loan = 'LOAN_PAYMENTS' in (out.get('plaid_category'), c.get('plaid_category'))
             cc_rank = 0 if loan and acct_type.get(c['account_id']) == 'credit' else 1
             cands.append(((dd, cc_rank, c['id']), c))
+            incoming_ranks.setdefault(c['id'], []).append((dd, cc_rank))
         if not cands:
             continue
         cands.sort(key=lambda x: x[0])
         if len(cands) > 1 and cands[0][0][:2] == cands[1][0][:2]:
             continue  # ambiguous (e.g. two identical payments) — leave for suggestions
-        best = cands[0][1]
+        proposals.append((out, cands[0][1], cands[0][0][:2]))
+
+    for out, best, rank in proposals:
+        # Require a unique closest match in both directions. Two identical
+        # bank debits must never claim the same card credit by sorting on ID.
+        candidates = incoming_ranks[best['id']]
+        if rank != min(candidates) or candidates.count(rank) != 1:
+            continue
         used.update((out['id'], best['id']))
         links.append((out, best))
 
@@ -264,7 +326,7 @@ def detect_transfers(supabase, user_id, lookback_days=LOOKBACK_DAYS,
                 [r for r in rows
                  if r['id'] not in used
                  and not r.get('transfer_group_id')
-                 and _is_self_move(r)
+                 and (_is_self_move(r) or r['id'] in payments)
                  and not _is_card_charge_mislabeled_payment(r, acct_type)]
     for r in one_sided:
         if not dry_run:

@@ -13,9 +13,26 @@
 // No iOS mirror yet (web-first); schema AND the suggestions RPC are shared, so an iOS
 // port adopts both unchanged.
 
+import { attachPeers, referenceFor, transferAccount, type Leg } from '@/lib/transferRoute'
 import { supabase } from '@/lib/supabase'
 import { monthBounds, parseLocalDate, toISODate } from '@/lib/dates'
 import type { Account, Transaction, UUID } from '@/types/domain'
+
+// Fetch both sides independently of pagination, the month or the account filter.
+// Batch group IDs to keep URLs short and stay below the PostgREST page cap.
+export async function withTransferPeers(rows: Transaction[]): Promise<Transaction[]> {
+  const ids = [...new Set(rows.flatMap(t => t.transfer_group_id ? [t.transfer_group_id] : []))]
+  if (!ids.length) return rows
+  const legs: Leg[] = []
+  for (let i = 0; i < ids.length; i += 80) {
+    const { data, error } = await supabase.from('transactions')
+      .select('id,account_id,amount,effective_date,iso_currency_code,transfer_group_id,accounts(name,mask,transfer_alias)')
+      .in('transfer_group_id', ids.slice(i, i+80))
+    if (error) throw error
+    legs.push(...(data as unknown as Leg[]))
+  }
+  return attachPeers(rows,legs)
+}
 
 const SELECT = '*, categories(*), transaction_tags(tag_id, tags(*))'
 
@@ -188,7 +205,7 @@ export function summarizeTransferGroup(
   legs: Transaction[],
   accountsById: Map<UUID, Account>,
 ): TransferGroupSummary {
-  const name = (id: UUID) => accountsById.get(id)?.name ?? 'Unknown account'
+  const name = (id: UUID) => transferAccount(accountsById.get(id))
   const out = legs.find((l) => l.amount > 0)
   const inn = legs.find((l) => l.amount < 0)
   const date = legs[0]?.effective_date ?? ''
@@ -213,6 +230,6 @@ export function summarizeTransferGroup(
     date,
     from: out ? name(out.account_id) : null,
     to: inn ? name(inn.account_id) : null,
-    external: leg.merchant_name || leg.description || 'external account',
+    external: referenceFor(leg)?.account || leg.merchant_name || leg.description || 'external account',
   }
 }

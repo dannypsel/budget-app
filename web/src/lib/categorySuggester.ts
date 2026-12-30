@@ -1,17 +1,14 @@
-// Port of PocketLens/Services/CategorySuggester.swift — keep in lockstep with iOS so the
-// swipe-review suggestions match. Precedence (Daniel's signal order, 2026-09-30):
-//   Plaid PFC detailed map -> Plaid PFC primary map -> learned merchant memory
-//   -> keyword rule (longest match) -> income by sign -> (suggest) fallback "Other".
-// Mirrors backend categorizer.apply_learned exactly.
-
+// Keep in sync with categorizer.apply_learned. Unresolved rows stay available for AI and review.
 import type { Category, CategoryRule, Transaction, UUID } from '@/types/domain'
 import { merchantKey } from '@/types/domain'
-import { incomeCategory } from '@/lib/categoryTree'
 
 // Plaid PFC detailed -> our category names, most specific first: Simplifi's
 // subcategory, then its top-level parent for users without the subcategory
 // (finer than primary; checked first).
 const detailMap: Record<string, string[]> = {
+  TRAVEL_FLIGHTS: ['Airfare'],
+  GENERAL_MERCHANDISE_ONLINE_MARKETPLACES: ['Shopping'],
+  GENERAL_MERCHANDISE_CLOTHING_AND_ACCESSORIES: ['Shopping'],
   FOOD_AND_DRINK_GROCERIES: ['Groceries'],
   FOOD_AND_DRINK_RESTAURANT: ['Restaurants', 'Dining & Drinks'],
   FOOD_AND_DRINK_FAST_FOOD: ['Fast Food', 'Dining & Drinks'],
@@ -39,9 +36,21 @@ const plaidMap: Record<string, string[]> = {
  *  bounds compare against ABS(amount), inclusive. Mirrors Swift
  *  CategorySuggester.ruleMatches + backend categorizer._rule_matches. */
 export function ruleMatches(rule: CategoryRule, txn: Transaction): boolean {
-  if (!rule.keyword) return false
-  const hay = `${txn.merchant_name ?? ''} ${txn.description ?? ''}`.toLowerCase()
-  if (!hay.includes(rule.keyword.toLowerCase())) return false
+  if (rule.import_status && rule.import_status !== 'active') return false
+  if (!rule.keyword?.trim()) return false
+  if (rule.match_account_id && rule.match_account_id !== txn.account_id) return false
+  const key = rule.keyword.trim().toLowerCase()
+  const source = rule.match_source ?? 'keyword'
+  if (source === 'keyword') {
+    if (!`${txn.merchant_name ?? ''} ${txn.description ?? ''}`.toLowerCase().includes(key))
+      return false
+  } else {
+    const hay =
+      source === 'statement'
+        ? (txn.original_description || txn.description)?.toLowerCase()
+        : merchantKey(txn)
+    if (!hay || !key.split(/\s+/).every((term) => hay.includes(term))) return false
+  }
 
   if (rule.direction === 'in' && !(txn.amount < 0)) return false
   if (rule.direction === 'out' && !(txn.amount > 0)) return false
@@ -56,7 +65,16 @@ export function ruleMatches(rule: CategoryRule, txn: Transaction): boolean {
  *  This single winner drives both actions (category + reimbursement) so the two
  *  can never disagree about which rule fired. */
 export function matchRule(txn: Transaction, rules: CategoryRule[]): CategoryRule | null {
-  const sorted = [...rules].sort((a, b) => b.keyword.length - a.keyword.length)
+  const sorted = [...rules].sort((a, b) => {
+    const x = a.keyword.trim().toLowerCase(),
+      y = b.keyword.trim().toLowerCase()
+    return (
+      Number(!!b.import_record) - Number(!!a.import_record) ||
+      y.length - x.length ||
+      Number(!!b.match_account_id) - Number(!!a.match_account_id) ||
+      (x < y ? -1 : x > y ? 1 : a.id.localeCompare(b.id))
+    )
+  })
   return sorted.find((r) => ruleMatches(r, txn)) ?? null
 }
 
@@ -66,6 +84,59 @@ export function matchRule(txn: Transaction, rules: CategoryRule[]): CategoryRule
 export interface Categorization {
   categoryId: UUID | null
   setReimbursement: boolean
+  exclude?: boolean
+}
+
+export function originalPurchase(t: Transaction, purchases: Transaction[]): UUID | null {
+  const merchant = merchantKey(t)
+  if (merchant.length < 3 || t.amount >= 0) return null
+  const exact = new Set<UUID>(),
+    partial = new Set<UUID>()
+  for (const p of purchases) {
+    if (
+      p.account_id !== t.account_id ||
+      p.pending ||
+      p.hidden ||
+      p.exclude_from_totals ||
+      p.transfer_group_id ||
+      p.transaction_splits?.length ||
+      !p.category_id ||
+      p.categories?.kind === 'income' ||
+      merchantKey(p) !== merchant
+    )
+      continue
+    const days = (Date.parse(t.date) - Date.parse(p.date)) / 86400000
+    if (!(days >= 0 && days <= 180)) continue
+    const diff = Math.round(p.amount * 100) + Math.round(t.amount * 100)
+    if (!diff) exact.add(p.category_id)
+    else if (diff > 0 && refundText(t)) partial.add(p.category_id)
+  }
+  const hits = exact.size ? exact : partial
+  return hits.size === 1 ? [...hits][0] : null
+}
+
+function refundText(t: Transaction) {
+  return /\b(refund|return|reversal)\b/i.test(t.description ?? '')
+}
+
+function isPayment(t: Transaction, type?: string) {
+  if (t.transfer_opt_out) return false
+  const detail = t.plaid_category_detail === 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT'
+  const names = [t.description, t.merchant_name].map((n) => n?.trim() || '')
+  if (type === 'credit' && t.amount < 0)
+    return (
+      detail ||
+      names.some((n) =>
+        /^(?:(?:automatic|autopay|mobile|online) payment *-? *thank(?: you)?|payment thank you-mobile)$/i.test(
+          n,
+        ),
+      )
+    )
+  if (type === 'depository' && t.amount > 0)
+    return (
+      detail || names.some((n) => /^(?:amex epayment(?: ach pmt.*)?|chase credit crd)$/i.test(n))
+    )
+  return false
 }
 
 export function resolveCategorization(
@@ -73,75 +144,83 @@ export function resolveCategorization(
   memory: Record<string, UUID>,
   rules: CategoryRule[],
   categories: Category[],
+  accountType?: string,
+  purchases: Transaction[] = [],
 ): Categorization {
-  return {
-    categoryId: autoMatch(txn, memory, rules, categories),
-    setReimbursement: matchRule(txn, rules)?.set_reimbursement ?? false,
+  if (
+    txn.category_id ||
+    txn.transfer_group_id ||
+    txn.transaction_splits?.length ||
+    txn.hidden ||
+    txn.exclude_from_totals
+  ) {
+    return { categoryId: null, setReimbursement: false }
   }
+  const rule = matchRule(txn, rules)
+  const payment = isPayment(txn, accountType)
+  const system = payment
+    ? 'Credit Card Payment'
+    : categories.find((c) => c.id === rule?.category_id && c.is_active === false)?.name
+  if (
+    payment ||
+    (system &&
+      ['Transfer', 'Credit Card Payment', 'Balance Adjustment', 'Uncategorized'].includes(system))
+  ) {
+    const id = categories.find((c) => c.name === system && c.is_active === false)?.id
+    return id && !txn.transfer_opt_out
+      ? { categoryId: id, setReimbursement: false, exclude: system !== 'Uncategorized' }
+      : { categoryId: null, setReimbursement: false }
+  }
+  const benefit =
+    accountType === 'credit' &&
+    txn.amount < 0 &&
+    txn.plaid_category === 'TRANSFER_IN' &&
+    !['TRANSFER_IN_SAVINGS', 'TRANSFER_IN_INVESTMENT_AND_RETIREMENT_FUNDS'].includes(
+      txn.plaid_category_detail ?? '',
+    ) &&
+    rule?.import_record &&
+    categories.some((c) => c.id === rule.category_id && c.kind === 'spend' && c.is_active !== false)
+  if (
+    !benefit &&
+    ['TRANSFER_IN', 'TRANSFER_OUT', 'LOAN_PAYMENTS'].includes(
+      txn.plaid_category?.toUpperCase() ?? '',
+    )
+  )
+    return { categoryId: null, setReimbursement: false }
+  const refund =
+    txn.amount < 0 && (accountType === 'credit' || accountType === 'loan' || refundText(txn))
+  const setReimbursement = !!rule?.set_reimbursement || refund
+  const key = merchantKey(txn)
+  const detail = detailMap[txn.plaid_category_detail?.toUpperCase() ?? '']
+  const primary = plaidMap[txn.plaid_category?.toUpperCase() ?? '']
+  const active = categories.filter((c) => c.is_active !== false)
+  const candidates = [
+    rule?.category_id,
+    refund && originalPurchase(txn, purchases),
+    key && memory[key],
+    ...[...(detail ?? []), ...(primary ?? [])].map(name => active.find(c => c.name === name)?.id),
+  ]
+  for (const id of candidates) {
+    if (!id) continue
+    const cat = active.find((c) => c.id === id)
+    if (!cat) continue
+    if (
+      (cat.kind === 'income' || cat.name === 'Income') &&
+      (txn.amount >= 0 || txn.is_reimbursement || setReimbursement)
+    )
+      continue
+    return { categoryId: id, setReimbursement }
+  }
+  return { categoryId: null, setReimbursement }
 }
 
-/** Best confident auto-guess for the category, or null. */
 export function autoMatch(
   txn: Transaction,
   memory: Record<string, UUID>,
   rules: CategoryRule[],
   categories: Category[],
 ): UUID | null {
-  const id = autoMatchInner(txn, memory, rules, categories)
-  // Guard: an outflow can never be Income. Merchant memory learned from a
-  // money-in transaction (or a sloppy keyword rule) would otherwise stamp
-  // Income on later outflows from the same merchant — seen 2026-09 with
-  // Tithe.ly, StubHub and bank transfers. (Diverges from the iOS port on
-  // purpose; port the guard there too.)
-  if (id != null && txn.amount > 0 && categories.find((c) => c.id === id)?.kind === 'income')
-    return null
-  return id
-}
-
-/** Inner precedence ladder for autoMatch (Plaid PFC maps -> memory -> rule ->
- *  income-by-sign). Kept separate so the Income guard above applies to every
- *  source uniformly. Transfer primaries never map (TRANSFER_IN is money
- *  moved, not income) — plaidMap deliberately omits them as category sources
- *  except INCOME itself. */
-function autoMatchInner(
-  txn: Transaction,
-  memory: Record<string, UUID>,
-  rules: CategoryRule[],
-  categories: Category[],
-): UUID | null {
-  const byName = (n: string) => categories.find((c) => c.name === n && c.is_active !== false)
-  const firstOf = (names: string[]) => names.map(byName).find((c) => c != null)
-  const isTransferSignal =
-    txn.plaid_category === 'TRANSFER_IN' ||
-    txn.plaid_category === 'TRANSFER_OUT' ||
-    txn.plaid_category === 'LOAN_PAYMENTS'
-  if (!isTransferSignal) {
-    const d = txn.plaid_category_detail?.toUpperCase()
-    if (d && detailMap[d]) {
-      const c = firstOf(detailMap[d])
-      if (c) return c.id
-    }
-    const p = txn.plaid_category?.toUpperCase()
-    if (p && plaidMap[p]) {
-      const c = firstOf(plaidMap[p])
-      if (c) return c.id
-    }
-  }
-
-  const key = merchantKey(txn)
-  if (key && memory[key]) return memory[key]
-
-  // The longest-keyword rule whose conditions pass; take its category if it sets one.
-  const winner = matchRule(txn, rules)
-  if (winner?.category_id) return winner.category_id
-
-  // Income by sign — but never for a Plaid transfer signal: a TRANSFER_IN
-  // leg is money moved between accounts, not income (mirrors the backend).
-  if (txn.amount < 0 && !isTransferSignal) {
-    const inc = incomeCategory(categories)
-    if (inc) return inc.id
-  }
-  return null
+  return resolveCategorization(txn, memory, rules, categories).categoryId
 }
 
 /** A short money label without forced cents: "$1,500", "$1,500.50". USD (the app's
@@ -156,6 +235,9 @@ function money(n: number): string {
  *  rule). Mirrors Swift CategoryRule.summary. */
 export function describeRule(rule: CategoryRule, categoryName: string | null): string {
   const conditions: string[] = [`"${rule.keyword}"`]
+  if (rule.match_source === 'statement') conditions.push('statement · all terms')
+  if (rule.match_source === 'payee') conditions.push('payee · all terms')
+  if (rule.match_account_id) conditions.push('one account')
   if (rule.direction === 'in') conditions.push('money in')
   else if (rule.direction === 'out') conditions.push('money out')
 
@@ -172,8 +254,7 @@ export function describeRule(rule: CategoryRule, categoryName: string | null): s
   return actions.length ? `${left} → ${actions.join(' + ')}` : left
 }
 
-/** Review-flow suggestion: auto-guess, else fall back to "Other"/first so a card always
- *  shows something the user can confirm or change. */
+/** Unknown merchants require an explicit choice in the review queue. */
 export function suggest(
   txn: Transaction,
   memory: Record<string, UUID>,
@@ -185,5 +266,5 @@ export function suggest(
     const cat = categories.find((c) => c.id === cid)
     if (cat) return cat
   }
-  return categories.find((c) => c.name === 'Other') ?? categories[0] ?? null
+  return null
 }

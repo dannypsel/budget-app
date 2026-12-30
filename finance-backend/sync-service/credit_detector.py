@@ -28,6 +28,8 @@ import logging
 
 from supabase_client import now_iso
 
+from card_status import closed_account_ids
+
 logger = logging.getLogger('credit_detector')
 
 # Half-cent slack when comparing used_amount against the credit amount —
@@ -94,6 +96,11 @@ def txn_matches_credit(credit, txn) -> bool:
         return False
 
     keywords = [k for k in (credit.get('detect_merchant_keywords') or []) if k]
+    # Preserve custom rules while recognizing the issuer's actual descriptor
+    # for the imported Fine Hotels benefit. Amount/tolerance still apply.
+    if ('hotel credit reimbursement' in [k.lower() for k in keywords]
+            and 'fine hotels' in str(credit.get('credit_name') or '').lower()):
+        keywords.append('platinum hotel credit')
     if keywords:
         haystacks = [str(txn.get('merchant_name') or '').lower(),
                      str(txn.get('description') or '').lower()]
@@ -198,7 +205,9 @@ def detect_credit_usage(supabase, user_id, today=None) -> dict:
         try:
             cards = supabase.table('churn_cards').select('id, account_id') \
                 .in_('id', card_ids).execute().data or []
-            account_by_card = {c['id']: c.get('account_id') for c in cards}
+            closed = closed_account_ids(supabase, user_id)
+            account_by_card = {c['id']: c.get('account_id') for c in cards
+                               if c.get('account_id') not in closed}
         except Exception:
             logger.exception('credit detection: failed to load cards',
                              extra={'user_id': user_id})

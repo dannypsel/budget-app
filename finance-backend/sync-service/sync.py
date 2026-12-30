@@ -101,17 +101,8 @@ def _fill_user_owned_defaults(rows: list) -> list:
 
 
 def _upsert_new_transactions(supabase, rows: list, item_id, user_id) -> int:
-    """Batch-upsert freshly added rows (ON CONFLICT DO NOTHING). Returns the
-    number of rows written.
-
-    The batch is all-or-nothing in PostgREST: one row the database rejects
-    (a constraint, an unexpected value shape from a new institution) fails the
-    whole page, and with it every transaction from every account on that page.
-    On a fresh item that reads as "the account is there, its transactions never
-    show up" (see _fill_user_owned_defaults for the first time this bit us).
-    So on a batch failure, retry row by row: keep the rows the database will
-    take, log the one(s) it won't with their Plaid ids, and let the cursor
-    advance instead of stalling the item on every run."""
+    """Keep successful inserts, but fail the page if any row is rejected.
+    Replaying the same page is safe because conflicts preserve user edits."""
     if not rows:
         return 0
     try:
@@ -121,7 +112,9 @@ def _upsert_new_transactions(supabase, rows: list, item_id, user_id) -> int:
             ignore_duplicates=True,
         ).execute()
         return len(rows)
-    except Exception:
+    except Exception as exc:
+        if getattr(exc, 'code', None) in ('PGRST204', '42703'):
+            raise
         logger.warning('batch transaction upsert failed; retrying row by row',
                        extra={'item_id': item_id, 'user_id': user_id, 'rows': len(rows)},
                        exc_info=True)
@@ -150,11 +143,34 @@ def _upsert_new_transactions(supabase, rows: list, item_id, user_id) -> int:
                     continue
                 except Exception:
                     pass
-            logger.exception('transaction row rejected by the database; skipping it',
+            logger.exception('transaction row rejected by the database; retaining page cursor',
                              extra={'item_id': item_id, 'user_id': user_id,
                                     'plaid_transaction_id': row.get('plaid_transaction_id'),
                                     'account_id': row.get('account_id')})
+    if written != len(rows):
+        raise RuntimeError(f'{len(rows) - written} transaction rows rejected; cursor retained')
     return written
+
+
+def _report_issue(db, item, issue):
+    # Health reporting must not break the sync if migration rollout is delayed.
+    try:
+        db.table('plaid_items').update({'sync_issue': issue}).eq('id', item['id']).execute()
+    except Exception:
+        logger.warning('Could not record bank health', extra={'item_id': item['id']})
+
+
+def _failure_action(exc):
+    if isinstance(exc, ApiException):
+        try:
+            body = json.loads(exc.body or '{}')
+        except (ValueError, TypeError):
+            return 'retry'
+        if isinstance(body, dict) and body.get('error_code') in {
+            'ITEM_LOGIN_REQUIRED', 'PENDING_EXPIRATION', 'PENDING_DISCONNECT', 'ACCESS_NOT_GRANTED',
+        }:
+            return 'reconnect'
+    return 'retry'
 
 
 def _is_product_not_ready(exc: Exception) -> bool:
@@ -264,6 +280,11 @@ def _finalize_user(supabase, user_id, full) -> dict:
                                 + int(ai_stats.get('rules_applied', 0)))
     except Exception:
         logger.exception('ai categorization failed', extra={'user_id': user_id})
+    try:
+        from bonus_monitor import monitor
+        monitor(supabase, user_id)
+    except Exception:
+        logger.exception('Bonus monitoring failed', extra={'user_id': user_id})
     return stats
 
 
@@ -282,7 +303,7 @@ def _ensure_institution_branding(plaid, supabase, item):
                     extra={'institution': item.get('institution_name')})
 
 
-def run_sync(user_id: str = None):
+def run_sync(user_id: str = None, *, item_ids=None, defer_log=False):
     """Full sync. user_id=None syncs every user's items; a user_id
     (app-triggered manual refresh) syncs only that user's items.
 
@@ -302,6 +323,8 @@ def run_sync(user_id: str = None):
         if user_id:
             q = q.eq('user_id', user_id)
         items = q.execute().data
+        if item_ids is not None:
+            items = [item for item in items if item["id"] in item_ids]
 
         # One bad credential set (e.g. a user's trial account got closed) must
         # not take down everyone else's sync — isolate failures per item.
@@ -324,11 +347,12 @@ def run_sync(user_id: str = None):
                 plaid = get_plaid_for_item(supabase, item)
                 _ensure_institution_branding(plaid, supabase, item)
                 outcome = sync_item(plaid, supabase, item, ctx_by_user[uid], stats, uid, refresh_balances=True)
-                if outcome == 'skipped_not_ready':
+                if outcome in ('skipped_not_ready', 'busy', 'missing_account'):
                     result['items_skipped'] += 1
                 else:
                     result['items_synced'] += 1
-            except Exception:
+            except Exception as exc:
+                _report_issue(supabase, item, _failure_action(exc))
                 err = traceback.format_exc()
                 item_errors.append(f"{item.get('institution_name')} ({item.get('plaid_item_id')}):\n{err}")
                 logger.exception('item sync failed', extra={
@@ -375,11 +399,15 @@ def run_sync(user_id: str = None):
             _log_end(supabase, log_id, 'error', stats, error='\n\n'.join(item_errors))
             logger.warning('sync finished with failed items',
                            extra={'failed_items': len(item_errors), **stats})
+        elif defer_log:
+            # Do not let clients polling after a timeout see premature success.
+            result['_log_id'] = log_id
         else:
             _log_end(supabase, log_id, 'success', stats)
             logger.info('sync complete', extra=stats)
 
     except Exception:
+        result['items_failed'] = max(1, result['items_failed'])
         error_msg = traceback.format_exc()
         logger.exception('sync run failed', extra={'user_id': user_id})
         _log_end(supabase, log_id, 'error', error=error_msg)
@@ -391,14 +419,16 @@ def sync_item(plaid, supabase, item: dict, ctx: dict, stats: dict, user_id: str,
     if not _acquire_item_lock(supabase, item_id):
         logger.info('skipping item, sync already in progress',
                     extra={'institution': item.get('institution_name')})
-        return
+        return 'busy'
     try:
         # Re-read cursor under the lock: another sync may have advanced it
         # between our select and acquiring the lock.
         fresh = supabase.table('plaid_items') \
-            .select('cursor, last_synced_at, backfill_requested') \
+            .select('cursor, last_synced_at, backfill_requested, is_active') \
             .eq('id', item_id).single().execute().data
         item = {**item, **fresh}
+        if item.get('is_active') is False:
+            return 'busy'
 
         # If a backfill was requested (POST /backfill/{item_id}) while another
         # sync held the lock, that sync may have saved a cursor after the
@@ -411,7 +441,9 @@ def sync_item(plaid, supabase, item: dict, ctx: dict, stats: dict, user_id: str,
                 'backfill_requested': False,
             }).eq('id', item_id).execute()
 
-        _sync_item_locked(plaid, supabase, item, ctx, stats, user_id, refresh_balances)
+        outcome = _sync_item_locked(plaid, supabase, item, ctx, stats, user_id, refresh_balances)
+        _report_issue(supabase, item, outcome)
+        return outcome
     except ApiException as exc:
         # A just-linked (or just-backfilled) item whose history Plaid hasn't
         # finished preparing. Not a failure: skip quietly and let a later
@@ -423,11 +455,101 @@ def sync_item(plaid, supabase, item: dict, ctx: dict, stats: dict, user_id: str,
                         'the next manual refresh retries',
                         extra={'institution': item.get('institution_name'),
                                'item_id': item_id})
+            _report_issue(supabase, item, 'preparing')
             return 'skipped_not_ready'
         raise
     finally:
         _release_item_lock(supabase, item_id)
-    return None
+
+
+def _posting_candidate(old, new):
+    def normalize(value):
+        return ' '.join((value or '').casefold().split())
+
+    merchant = normalize(old.get('merchant_name') or old.get('description'))
+    if not merchant or merchant != normalize(new.get('merchant_name') or new.get('name')):
+        return False
+    if not amounts_equal(old['amount'], new['amount']) or not old.get('date'):
+        return False
+    currency = new.get('iso_currency_code') or new.get('unofficial_currency_code')
+    if currency != old.get('iso_currency_code'):
+        return False
+    date = datetime.date.fromisoformat
+    return 0 <= (date(str(new['date'])) - date(str(old['date']))).days <= 3
+
+
+def is_local_transaction_id(pid: str) -> bool:
+    """Manual, CSV and legacy Simplifi IDs are outside the bank snapshot."""
+    return pid.startswith(('manual:', 'csv:', 'simplifi-', 'relink:'))
+
+
+def promote_postings(db, accounts, incoming, removed, pending):
+    """Promote in place. Explicit references reserve their matches before
+    considering unique, same-account replacements for removed authorizations."""
+    from collections import Counter
+    pending = {pid: row for pid, row in pending.items() if not is_local_transaction_id(pid)}
+    posted = {pid: t for pid, t in incoming.items()
+              if not t['pending'] and t['account_id'] in accounts and pid not in removed}
+    choices = {}
+    for pid, txn in posted.items():
+        ref = txn.get('pending_transaction_id')
+        if ref in pending and pending[ref]['account_id'] == accounts[txn['account_id']]:
+            choices[pid] = [ref]
+    reserved = {refs[0] for refs in choices.values()}
+    pool = (removed & pending.keys()) - reserved
+    for pid, txn in posted.items():
+        if not pool or txn.get('pending_transaction_id'):
+            continue
+        choices[pid] = [ref for ref in pool
+                        if pending[ref]['account_id'] == accounts[txn['account_id']]
+                        and _posting_candidate(pending[ref], txn)]
+    uses = Counter(ref for refs in choices.values() for ref in refs)
+    promoted, review, ambiguous = {}, set(), set()
+    for pid, refs in choices.items():
+        if not refs:
+            continue
+        if len(refs) != 1 or uses[refs[0]] != 1:
+            ambiguous.update(refs)
+            review.add(pid)
+            continue
+        ref = refs[0]
+        old = pending[ref]
+        txn = posted[pid]
+        fields = plaid_txn_fields(txn)
+        if not amounts_equal(old['amount'], txn['amount']):
+            if old.get('transfer_kind') == 'auto':
+                unlink_groups(db, [old['transfer_group_id']])
+            if not old.get('user_flag') and db.table('transaction_splits').select('id').eq(
+                    'transaction_id', old['id']).limit(1).execute().data:
+                fields.update(user_flag='YELLOW', user_flag_note='Posted amount changed. Review splits.')
+        result = db.table('transactions').update({
+            **fields, 'plaid_transaction_id': pid, 'updated_at': now_iso(),
+        }).eq('account_id', old['account_id']).eq('plaid_transaction_id', ref).eq(
+            'pending', True).execute()
+        if not result.data:
+            raise RuntimeError('Pending transaction changed during sync')
+        promoted[pid] = ref
+    # Retain ambiguous originals (including splits and notes) outside totals.
+    if ambiguous:
+        def retire(fields):
+            db.table('transactions').update(fields).in_(
+                'plaid_transaction_id', list(ambiguous)).eq('pending', True).execute()
+
+        flags = {'hidden': True, 'exclude_from_totals': True}
+        try:
+            retire({**flags, 'pending_retired': True})
+        except Exception as exc:
+            if getattr(exc, 'code', None) not in ('42703', 'PGRST204'):
+                raise
+            logger.warning('pending_retired missing during schema rollout')
+            retire(flags)
+    return promoted, review, ambiguous
+
+
+def posting_flags(pid, review):
+    if pid in review:
+        return {'user_flag': 'YELLOW', 'user_flag_note': 'Multiple possible pending matches. Review this payment.'}
+    return {'user_flag': None, 'user_flag_note': None} if review else {}
 
 
 def _sync_item_locked(plaid, supabase, item, ctx, stats, user_id, refresh_balances):
@@ -444,16 +566,58 @@ def _sync_item_locked(plaid, supabase, item, ctx, stats, user_id, refresh_balanc
 
     # ── Transactions (cursor-based, incremental) ──────────────────────
     cursor = item.get('cursor') or None  # None = full history on first run
-    has_more = True
+    # Plaid can put a removal on an earlier page than its replacement.
+    pages = []
+    while True:
+        page = plaid.transactions_sync(txn_sync_request(access_token, cursor)).to_dict()
+        pages.append(page)
+        cursor = page['next_cursor']
+        if not page['has_more']:
+            break
 
-    while has_more:
-        response = plaid.transactions_sync(txn_sync_request(access_token, cursor)).to_dict()
+    incoming = {t['transaction_id']: t for page in pages for t in page.get('added', [])}
+    removed = {t['transaction_id'] for page in pages for t in page.get('removed', [])
+               if not is_local_transaction_id(t['transaction_id'])}
+    review = set()
+    promoted = {}
+    if acct_map and incoming and (removed or any(t.get('pending_transaction_id') for t in incoming.values())):
+        pending = {}
+        start = 0
+        while True:
+            # Select the full row so this also works before pending_retired
+            # exists. Retired holds cannot be candidates for another posting.
+            rows = (supabase.table('transactions').select('*')
+                    .in_('account_id', list(acct_map.values())).eq('pending', True)
+                    .order('id').range(start, start + 499).execute().data)
+            pending.update((r['plaid_transaction_id'], r) for r in rows
+                           if not r.get('pending_retired'))
+            if len(rows) < 500:
+                break
+            start += len(rows)
+        if pending:
+            # Exact posted IDs win on a cursor reset or retry.
+            ids = list(incoming)
+            for i in range(0, len(ids), 80):
+                for row in supabase.table('transactions').select('plaid_transaction_id').in_(
+                        'plaid_transaction_id', ids[i:i+80]).execute().data:
+                    incoming.pop(row['plaid_transaction_id'], None)
+            promoted, review, ambiguous = promote_postings(supabase, acct_map, incoming, removed, pending)
+            stats['transactions_modified'] += len(promoted)
+            removed.difference_update(promoted.values(), ambiguous)
 
+    missing_account = False
+    for response in pages:
         # Added — resolve account_id from the in-memory map (F1), no per-txn query.
         new_txns = []
+        # One accounts_get refreshes every account. Bound retries to one per
+        # page so a missing account cannot cause hundreds of balance rewrites.
+        refreshed_for_miss = False
         for txn in response.get('added', []):
+            if txn['transaction_id'] in promoted:
+                continue
             acct_uuid = acct_map.get(txn['account_id'])
-            if acct_uuid is None:
+            if acct_uuid is None and not refreshed_for_miss:
+                refreshed_for_miss = True
                 # A brand-new account appeared in transactions but not the map
                 # (skipped accounts_get, or created since). Refresh once.
                 acct_map, acct_types = _refresh_accounts_and_balances(plaid, supabase, access_token, item_id, user_id, stats)
@@ -466,6 +630,7 @@ def _sync_item_locked(plaid, supabase, item, ctx, stats, user_id, refresh_balanc
                 # account's rows on this page were dropped and the cursor never
                 # advanced, so the item re-failed on every run. Skip the row and
                 # keep going; reconcile.py re-offers it once the account exists.
+                missing_account = True
                 logger.warning('transaction references an account Plaid did not '
                                'return from accounts_get; skipping row',
                                extra={'item_id': item_id, 'user_id': user_id,
@@ -478,6 +643,7 @@ def _sync_item_locked(plaid, supabase, item, ctx, stats, user_id, refresh_balanc
                 'account_id': acct_uuid,
                 'category_id': None,
                 'is_reimbursement': False,
+                **posting_flags(txn['transaction_id'], review),
                 **plaid_txn_fields(txn),
             })
 
@@ -491,15 +657,15 @@ def _sync_item_locked(plaid, supabase, item, ctx, stats, user_id, refresh_balanc
             # DO NOTHING on conflict: an added event can replay over an existing
             # row (crash-replay of a page, or a row reconcile.py healed ahead of
             # the cursor) — merge semantics would reset category_id and clobber
-            # user edits. Pending→posted never needs the merge: Plaid issues a
-            # new transaction_id plus a removed event for the pending one.
+            # user edits. Pending replacements were handled above.
             stats['transactions_added'] += _upsert_new_transactions(
                 supabase, new_txns, item_id, user_id)
 
         # Modified (don't overwrite user's category).
         # ponytail: per-row UPDATE — each row has distinct values; batch only if
         # a bank ever streams large modified sets.
-        modified = response.get('modified', [])
+        modified = [t for t in response.get('modified', [])
+                    if not is_local_transaction_id(t['transaction_id'])]
         # An amount change breaks an auto-detected pair's net-zero invariant —
         # unlink so this run's detect pass re-evaluates. Manual links are the
         # user's assertion; leave them alone. One batched pre-read, not per-row.
@@ -515,14 +681,6 @@ def _sync_item_locked(plaid, supabase, item, ctx, stats, user_id, refresh_balanc
             broken = [p['transfer_group_id'] for p in amount_changed
                       if p.get('transfer_kind') == 'auto']
             unlink_groups(supabase, broken)
-            # User-owned splits sum to the OLD amount; a changed amount leaves them
-            # stale (and would trip the split_sum_balanced constraint on the next
-            # edit). Clear them so the txn re-surfaces as uncategorized, mirroring
-            # the auto-transfer unlink above. Sync never re-creates splits.
-            changed_ids = [p['id'] for p in amount_changed]
-            if changed_ids:
-                supabase.table('transaction_splits').delete() \
-                    .in_('transaction_id', changed_ids).execute()
         for txn in modified:
             supabase.table('transactions').update({
                 **plaid_txn_fields(txn),
@@ -531,7 +689,7 @@ def _sync_item_locked(plaid, supabase, item, ctx, stats, user_id, refresh_balanc
             stats['transactions_modified'] += 1
 
         # Removed — one batched delete (F4).
-        removed_ids = [t['transaction_id'] for t in response.get('removed', [])]
+        removed_ids = [t['transaction_id'] for t in response.get('removed', []) if t['transaction_id'] in removed]
         if removed_ids:
             # A deleted leg (usually a pending row replaced by its posted twin)
             # would orphan its transfer partner: unlink those groups after the
@@ -539,18 +697,20 @@ def _sync_item_locked(plaid, supabase, item, ctx, stats, user_id, refresh_balanc
             # groups too — the pair is physically gone, and unlink_groups sets
             # no opt-out, so the replacement resurfaces via suggestions.
             linked = supabase.table('transactions') \
-                .select('transfer_group_id') \
+                .select('transfer_group_id, pending, hidden, plaid_transaction_id') \
                 .in_('plaid_transaction_id', removed_ids) \
                 .execute().data
-            supabase.table('transactions') \
-                .delete() \
-                .in_('plaid_transaction_id', removed_ids) \
-                .execute()
-            unlink_groups(supabase, {r['transfer_group_id'] for r in linked})
-            stats['transactions_removed'] += len(removed_ids)
+            linked = [r for r in linked if not (r.get('hidden') and r.get('pending'))]
+            removed_ids = [r['plaid_transaction_id'] for r in linked]
+            if removed_ids:
+                supabase.table('transactions') \
+                    .delete() \
+                    .in_('plaid_transaction_id', removed_ids) \
+                    .execute()
+                unlink_groups(supabase, {r['transfer_group_id'] for r in linked})
+                stats['transactions_removed'] += len(removed_ids)
 
         cursor = response['next_cursor']
-        has_more = response['has_more']
 
         # Checkpoint the cursor after every page: a backfill longer than the
         # Lambda 15-min cap would otherwise restart from the stale cursor on
@@ -560,6 +720,8 @@ def _sync_item_locked(plaid, supabase, item, ctx, stats, user_id, refresh_balanc
         supabase.table('plaid_items').update({'cursor': cursor}) \
             .eq('id', item_id).execute()
 
+    if missing_account:
+        return 'missing_account'
     supabase.table('plaid_items').update({
         'cursor': cursor,
         'last_synced_at': now_iso(),
@@ -645,6 +807,15 @@ def _refresh_accounts_and_balances(plaid, supabase, access_token, item_id, user_
             .not_.in_('plaid_account_id', seen) \
             .execute()
 
+    # Holdings are optional. Keep their failure separate from transaction sync.
+    if 'investment' in acct_types.values():
+        try:
+            from investment_holdings import refresh_holdings
+            refresh_holdings(plaid, supabase, access_token, user_id, acct_map,
+                             acct_types, accounts_response.get('item') or {})
+        except Exception:
+            logger.warning('Investment snapshot write unavailable')
+
     return acct_map, acct_types
 
 
@@ -700,7 +871,7 @@ def run_sync_for_item(plaid_item_id: str, webhook_code: str = None):
         # Only pull balances on first-history events or when they're stale.
         refresh = webhook_code in (None, 'INITIAL_UPDATE', 'HISTORICAL_UPDATE') or _balances_stale(item)
         outcome = sync_item(plaid, supabase, item, load_guess_context(user_id), stats, user_id, refresh_balances=refresh)
-        if outcome == 'skipped_not_ready':
+        if outcome in ('skipped_not_ready', 'busy', 'missing_account'):
             result['items_skipped'] = 1
         else:
             result['items_synced'] = 1
@@ -716,7 +887,8 @@ def run_sync_for_item(plaid_item_id: str, webhook_code: str = None):
         _log_end(supabase, log_id, 'success', stats)
         logger.info('item sync complete',
                     extra={'plaid_item_id': plaid_item_id, **stats})
-    except Exception:
+    except Exception as exc:
+        _report_issue(supabase, item, _failure_action(exc))
         error_msg = traceback.format_exc()
         logger.exception('item sync failed',
                          extra={'plaid_item_id': plaid_item_id, 'user_id': user_id})

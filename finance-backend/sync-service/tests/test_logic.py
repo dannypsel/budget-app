@@ -11,7 +11,7 @@ covered by tests/test_integration.py against a real local Supabase.
 
 Features covered:
   1. Transaction sync   — Plaid→row mapping, account map, cursor loop, stats
-  2. Categorization     — learned memory > keyword (by specificity) > income-by-sign
+  2. Categorization     — keyword > learned memory > Plaid
   3. Net worth math     — assets vs liabilities, negative clamp, inactive + manual accts
   4. Recurring flows    — one delta per elapsed period, then last_applied_date advances
 
@@ -19,6 +19,7 @@ Run:  pytest tests/test_logic.py      (from finance-backend/sync-service)
 """
 import datetime
 
+import pytest
 import sync
 from categorizer import _merchant_key, apply_learned
 from tests.fakes import FakePlaid, FakeSupabase
@@ -115,7 +116,7 @@ def test_transaction_sync_logic():
 
     # auto-categorization at sync time
     assert groc["category_id"] == "cat-groceries", "learned merchant memory should apply"
-    assert pay["category_id"] == "cat-income", "negative amount → Income"
+    assert pay["category_id"] == "cat-income", "Plaid income category"
     assert card["category_id"] is None, "no memory/rule/income → left for in-app review"
 
     # modified: fields updated, user's category preserved
@@ -249,8 +250,7 @@ def test_original_description_is_plaid_owned_and_requested():
 
 # ── 2. Categorization ───────────────────────────────────────────────────────
 def test_categorization_logic():
-    """Precedence on sync: learned memory > keyword rule (longest wins, no priority)
-    > income-by-sign; an already-categorized txn is untouched; unknowns stay blank."""
+    """Precedence on sync: keyword rule > learned memory > Plaid; an already-categorized txn is untouched; unknowns stay blank."""
     ctx = {
         "memory": {"amazon": "cat-shopping"},          # user taught Amazon → Shopping
         "rules": [
@@ -263,7 +263,7 @@ def test_categorization_logic():
         {"merchant_name": "  Amazon ", "description": "AMZN MKTP", "amount": 20.0},   # memory (normalized)
         {"merchant_name": "Blue Coffee Bar", "description": "", "amount": 5.0},       # longest keyword
         {"merchant_name": "Corner Coffee", "description": "", "amount": 4.0},         # shorter keyword
-        {"merchant_name": "Employer", "description": "DIRECT DEP", "amount": -4200.0},# income by sign
+        {"merchant_name": "Employer", "description": "DIRECT DEP", "amount": -4200.0},# unidentified credit
         {"merchant_name": "Mystery LLC", "description": "", "amount": 12.0},          # nothing matches
         {"merchant_name": "Amazon", "description": "", "amount": 30.0,
          "category_id": "cat-manual"},                                               # already set
@@ -274,7 +274,7 @@ def test_categorization_logic():
     assert txns[0]["category_id"] == "cat-shopping", "memory should win, merchant normalized"
     assert txns[1]["category_id"] == "cat-dining", "longest matching keyword should win"
     assert txns[2]["category_id"] == "cat-drinks"
-    assert txns[3]["category_id"] == "cat-income", "money-in maps to Income"
+    assert txns[3].get("category_id") is None, "unknown credits require review"
     assert txns[4].get("category_id") is None, "unknown stays uncategorized for review"
     assert txns[5]["category_id"] == "cat-manual", "existing category must be preserved"
 
@@ -296,7 +296,7 @@ def test_income_guard_on_outflows():
     txns = [
         {"merchant_name": "Tithe.ly", "description": "", "amount": 2163.03},
         {"merchant_name": "StubHub", "description": "", "amount": 1833.37},
-        {"merchant_name": "Acme Payroll", "description": "", "amount": -2650.0},
+        {"merchant_name": "Acme Payroll", "description": "", "amount": -2650.0, "plaid_category": "INCOME"},
     ]
 
     apply_learned(txns, ctx)
@@ -323,7 +323,7 @@ def test_conditional_rules_on_import():
     txns = [
         # Rent share: credit (negative), |amount| >= 1500 -> Rent + reimbursement.
         {"merchant_name": "Ved Rao", "description": "Zelle", "amount": -1800.0},
-        # Small Zelle below threshold -> rule ignored, money-in falls to Income.
+        # Small Zelle below threshold stays uncategorized.
         {"merchant_name": "Ved Rao", "description": "Zelle", "amount": -22.0},
         # Right amount but wrong direction (a payment OUT to Ved) -> rule ignored.
         {"merchant_name": "Ved Rao", "description": "Zelle", "amount": 1800.0},
@@ -333,7 +333,7 @@ def test_conditional_rules_on_import():
 
     assert txns[0]["category_id"] == "cat-rent", "rule sets the category"
     assert txns[0].get("is_reimbursement") is True, "rule flags the reimbursement"
-    assert txns[1]["category_id"] == "cat-income", "below threshold: rule skipped, income by sign"
+    assert txns[1].get("category_id") is None, "below threshold: rule skipped"
     assert txns[1].get("is_reimbursement") is None, "no reimbursement below threshold"
     assert txns[2].get("is_reimbursement") is None, "wrong direction: rule does not fire"
     assert txns[2].get("category_id") is None, "outgoing payment stays uncategorized"
@@ -361,7 +361,7 @@ def test_card_refund_flagged_as_reimbursement():
          "plaid_category": "LOAN_PAYMENTS"},
         # Loan-account credit behaves like a card credit.
         {"account_id": "loan-1", "merchant_name": "Overpayment Refund", "amount": -40.0},
-        # Depository credit is real income, unchanged.
+        # Unidentified depository credit.
         {"account_id": "checking-1", "merchant_name": "Employer", "amount": -4200.0},
         # A card DEBIT (spend) is untouched by the refund path.
         {"account_id": "card-1", "merchant_name": "Coffee", "amount": 5.0},
@@ -377,7 +377,7 @@ def test_card_refund_flagged_as_reimbursement():
     assert txns[2].get("category_id") is None, "card payoff stays uncategorized (transfer detection excludes it)"
     assert txns[3].get("is_reimbursement") is True, "loan-account credit is a refund too"
     assert txns[4].get("is_reimbursement") is None, "depository credit is real income"
-    assert txns[4]["category_id"] == "cat-income", "depository credit maps to Income"
+    assert txns[4].get("category_id") is None, "credit alone is insufficient"
     assert txns[5].get("is_reimbursement") is None, "a card debit (spend) is never a reimbursement"
 
 
@@ -552,6 +552,9 @@ def test_unknown_account_row_is_skipped_not_fatal():
         ],
         pages=[{
             "added": [
+                {"transaction_id": "t-ghost-2", "account_id": "pa-ghost-card",
+                 "date": "2026-06-09", "authorized_date": None, "amount": 11.0,
+                 "merchant_name": "Ghost", "name": "GHOST", "pending": False},
                 {"transaction_id": "t-ghost", "account_id": "pa-ghost-card",
                  "date": "2026-06-10", "authorized_date": None, "amount": 12.0,
                  "merchant_name": "Ghost", "name": "GHOST", "pending": False},
@@ -575,7 +578,7 @@ def test_unknown_account_row_is_skipped_not_fatal():
     assert db.one("transactions", plaid_transaction_id="t-ghost") is None
     assert db.one("plaid_items", id="item-1")["cursor"] == "cur-1", "cursor must still advance"
     assert stats["transactions_added"] == 1
-    # The map miss triggered exactly one extra accounts_get, not a crash.
+    # Repeated misses on this page trigger only one extra balance refresh.
     assert plaid.accounts_get_count == 2
 
 
@@ -587,7 +590,7 @@ def plaid_items_row(db):
 def test_batch_upsert_failure_falls_back_to_per_row():
     """PostgREST batch upserts are all-or-nothing. When the batch fails, retry
     row by row so the rows the database accepts are written and only the bad
-    one is dropped (and logged); the caller's count reflects what landed."""
+    one remains retryable. The caller must not checkpoint this page."""
     class RejectingDb:
         """Wraps FakeSupabase: any transactions upsert whose payload contains
         the poison row raises, mimicking a constraint violation."""
@@ -617,9 +620,8 @@ def test_batch_upsert_failure_falls_back_to_per_row():
         {"plaid_transaction_id": "t-bad", "user_id": USER, "account_id": "a", "amount": 2.0},
         {"plaid_transaction_id": "t-ok-2", "user_id": USER, "account_id": "a", "amount": 3.0},
     ]
-    written = sync._upsert_new_transactions(RejectingDb(db), rows, "item-1", USER)
-
-    assert written == 2
+    with pytest.raises(RuntimeError, match="cursor retained"):
+        sync._upsert_new_transactions(RejectingDb(db), rows, "item-1", USER)
     assert db.one("transactions", plaid_transaction_id="t-ok-1") is not None
     assert db.one("transactions", plaid_transaction_id="t-ok-2") is not None
     assert db.one("transactions", plaid_transaction_id="t-bad") is None
@@ -628,6 +630,12 @@ def test_batch_upsert_failure_falls_back_to_per_row():
     clean = FakeSupabase()
     assert sync._upsert_new_transactions(clean, rows[:1], "item-1", USER) == 1
     assert sync._upsert_new_transactions(clean, [], "item-1", USER) == 0
+
+    # A replay after the rejected row is corrected inserts only that row.
+    db.one("transactions", plaid_transaction_id="t-ok-1")["category_id"] = "user-saved"
+    sync._upsert_new_transactions(db, rows, "item-1", USER)
+    assert len(db.rows("transactions")) == 3
+    assert db.one("transactions", plaid_transaction_id="t-ok-1")["category_id"] == "user-saved"
 
 
 def test_guess_context_finds_personal_income_and_skips_archived(monkeypatch):

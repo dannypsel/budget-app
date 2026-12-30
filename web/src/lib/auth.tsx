@@ -62,7 +62,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     supabase.auth.getSession().then(({ data }) => {
       // Reload with a still-pending recovery session → stay on the reset screen.
-      if (data.session && localStorage.getItem(RECOVERY_KEY)) setRecovery(true)
+      if (data.session && sessionStorage.getItem(RECOVERY_KEY)) setRecovery(true)
       apply(data.session)
       setLoading(false)
     })
@@ -71,11 +71,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // router shows the reset screen rather than dropping the user into the app. Signing
       // out (incl. "Back to sign in" on the reset screen) leaves the recovery flow.
       if (event === 'PASSWORD_RECOVERY') {
-        localStorage.setItem(RECOVERY_KEY, '1')
+        sessionStorage.setItem(RECOVERY_KEY, '1')
         setRecovery(true)
       }
       if (event === 'SIGNED_OUT') {
-        localStorage.removeItem(RECOVERY_KEY)
+        sessionStorage.removeItem(RECOVERY_KEY)
         setRecovery(false)
       }
       apply(s)
@@ -128,7 +128,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   async function updatePassword(password: string) {
     const { error } = await supabase.auth.updateUser({ password })
     if (error) throw error
-    localStorage.removeItem(RECOVERY_KEY)
+    sessionStorage.removeItem(RECOVERY_KEY)
     setRecovery(false)
   }
 

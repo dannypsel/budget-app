@@ -1,16 +1,11 @@
-// The single nav config for the whole app: the Simplifi-style sidebar.
-// (The Spending Plan entry was removed 2026-10-20 at Daniel's direction;
-// Budgets is the forward-looking planning surface.)
-
 import {
-  BarChart3,
+  CalendarRange, Eye, ChartPie, BarChart3,
   CreditCard,
   Gift,
   Landmark,
   LayoutDashboard,
   ReceiptText,
   Settings,
-  TrendingUp,
   Trophy,
   Wallet,
   type LucideIcon,
@@ -22,12 +17,14 @@ export const sidebarNav: NavItem[] = [
   { label: "Dashboard", to: "/", icon: LayoutDashboard },
   { label: "Transactions", to: "/transactions", icon: ReceiptText },
   { label: "Accounts", to: "/accounts", icon: Landmark },
+  { label: "Watchlist", to: "/watchlist", icon: Eye },
+  { label: "Spending plan", to: "/spending-plan", icon: CalendarRange },
+  { label: "Investments", to: "/wealth", icon: ChartPie },
   { label: "Budgets", to: "/budgets", icon: Wallet },
   { label: "Churning", to: "/churning", icon: CreditCard },
   { label: "Rewards", to: "/rewards", icon: Gift },
   { label: "Discretionary", to: "/discretionary", icon: Trophy },
   { label: "Reports", to: "/reports", icon: BarChart3 },
-  { label: "Retirement", to: "/retirement", icon: TrendingUp },
   { label: "Settings", to: "/settings", icon: Settings },
 ];
 

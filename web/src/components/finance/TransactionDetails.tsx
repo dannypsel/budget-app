@@ -332,14 +332,14 @@ function Attachments({ txn, onError }: { txn: Transaction; onError: (e: unknown)
   )
 }
 
-function RuleAndRecurring({ txn }: { txn: Transaction }) {
+export function RuleAndRecurring({ txn, onRuleClose }: { txn: Transaction; onRuleClose?: () => void }) {
   const addRule = useAddRule()
   const { data: series = [] } = useRecurringSeries()
   const setStatus = useSetRecurringStatus()
   const key = merchantKey(txn)
   const mine = useMemo(() => series.find((s) => s.merchantKey === key), [series, key])
   const [keyword, setKeyword] = useState(displayName(txn))
-  const [ruleOpen, setRuleOpen] = useState(false)
+  const [ruleOpen, setRuleOpen] = useState(!!onRuleClose)
   const [lastId, setLastId] = useState(txn.id)
   if (txn.id !== lastId) {
     setLastId(txn.id)
@@ -360,6 +360,7 @@ function RuleAndRecurring({ txn }: { txn: Transaction }) {
                 onSuccess: () => {
                   toast.success(`Rule created: payee contains “${keyword.trim()}” → ${txn.categories?.name ?? 'category'}`)
                   setRuleOpen(false)
+                  onRuleClose?.()
                 },
                 onError: () => toast.error('Could not create rule'),
               },
@@ -375,7 +376,7 @@ function RuleAndRecurring({ txn }: { txn: Transaction }) {
             get categorized as <strong className="text-foreground">{txn.categories?.name}</strong>
           </span>
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setRuleOpen(false)} className="rounded-full px-3 py-1 text-xs text-muted-foreground hover:bg-accent">
+            <button type="button" onClick={() => {setRuleOpen(false);onRuleClose?.()}} className="rounded-full px-3 py-1 text-xs text-muted-foreground hover:bg-accent">
               Cancel
             </button>
             <button type="submit" disabled={addRule.isPending} className="rounded-full bg-primary px-3 py-1 text-xs font-medium text-primary-foreground disabled:opacity-50">

@@ -1,3 +1,5 @@
+import { ScenePicker } from '@/appearance/Appearance'
+import { RuleImport } from '@/components/finance/RuleImport'
 // Settings — minimal Simplifi-style list: six sections (General, Accounts,
 // Categories, Rules, Notifications, Data), each a list row that opens a simple
 // sub-view, plus the delete-account danger row at the bottom. The backend
@@ -22,7 +24,6 @@ import {
   ChevronRight,
   Database,
   Download,
-  Eye,
   EyeOff,
   FolderCog,
   Gamepad2,
@@ -30,7 +31,6 @@ import {
   Monitor,
   Moon,
   Pencil,
-  Plug,
   Plus,
   RotateCcw,
   Sparkles,
@@ -44,6 +44,9 @@ import {
 import { useTheme } from 'next-themes'
 import { toast } from 'sonner'
 import { InstitutionLogo } from '@/components/finance/InstitutionLogo'
+import { useReviewPrefs } from '@/lib/reviewPrefs'
+import { AccountActions, BankActions } from '@/components/finance/BankMenus'
+import { bankHealth } from '@/lib/bankHealth'
 import { PlaidCredentialsCard } from '@/components/finance/PlaidCredentialsCard'
 import { CategoryIcon } from '@/components/finance/CategoryIcon'
 import { BackfillPromptDialog } from '@/components/finance/BackfillPromptDialog'
@@ -90,9 +93,9 @@ import {
   forgetMerchant,
   fetchTransactionsRange,
 } from '@/data/transactions'
+import { Notifications } from '@/components/ReviewTools'
 import { plaidLinkUrl, plaidReconnectUrl } from '@/data/sync'
 import { openWarmTab, isTrustedMessageOrigin } from '@/data/backend'
-import { formatShortDate } from '@/lib/dates'
 import { setDefaultCurrency } from '@/lib/money'
 import { transactionsToCsv, downloadCsv } from '@/lib/exportCsv'
 import type { Account, Category, CategoryRule, RuleDirection, UUID } from '@/types/domain'
@@ -198,15 +201,20 @@ const SECTIONS: { id: Section; label: string; Icon: typeof User }[] = [
 export default function SettingsPage() {
   const { user, signOut } = useAuth()
   const { data: banks = [] } = usePlaidItems()
-  const [section, setSection] = useState<Section | null>(null)
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const queryClient = useQueryClient()
 
-  // ?setup=1 (fresh signup via the manual-account dialog, or AppLayout): drop
-  // straight into the Accounts section where the Plaid Link flow lives.
-  useEffect(() => {
-    if (searchParams.get('setup') === '1') setSection('accounts')
-  }, [searchParams])
+  // Fresh signups enter Accounts directly. Keep all subviews addressable and
+  // resolve the URL on each render so browser navigation restores the right section.
+  const section = searchParams.get('setup') === '1'
+    ? 'accounts' : SECTIONS.find(s => s.id === searchParams.get('section'))?.id
+  function setSection(next: Section | null) {
+    const params = new URLSearchParams(searchParams)
+    params.delete('setup')
+    if (next) params.set('section', next)
+    else params.delete('section')
+    setSearchParams(params)
+  }
 
   // ── Plaid Link tab flow (preserved verbatim from the previous page) ──────
   const messageListenerRef = useRef<((e: MessageEvent) => void) | null>(null)
@@ -240,6 +248,7 @@ export default function SettingsPage() {
       institution?: string
       new_account?: unknown
     }
+    void queryClient.invalidateQueries({ queryKey: ['plaid-credentials'] })
     if (data.new_account) {
       setBackfillItem({ itemId: data.item_id, institutionName: data.institution ?? 'New bank' })
     } else {
@@ -292,12 +301,17 @@ export default function SettingsPage() {
     return <GeneralSection onBack={() => setSection(null)} />
   if (section === 'accounts')
     return (
+      <>
       <AccountsSection
         onBack={() => setSection(null)}
+        select={setSection}
         addBank={addBank}
         reconnectBank={reconnectBank}
         highlightSetup={searchParams.get('setup') === '1'}
       />
+      {backfillItem && <BackfillPromptDialog open institutionName={backfillItem.institutionName}
+        itemId={backfillItem.itemId} onClose={() => setBackfillItem(null)} />}
+      </>
     )
   if (section === 'categories') return <CategoriesSection onBack={() => setSection(null)} />
   if (section === 'rules') return <RulesSection onBack={() => setSection(null)} />
@@ -540,6 +554,7 @@ function GeneralSection({ onBack }: { onBack: () => void }) {
               )
             })}
           </div>
+          <ScenePicker />
         </section>
         <section className="card-surface p-6">
           <h3 className="mb-1 text-xl font-medium leading-7 text-foreground">Install app</h3>
@@ -580,14 +595,13 @@ function AccountRow({
   busy: boolean
 }) {
   const meta = [
-    account.official_name,
-    account.mask ? `••${account.mask}` : null,
-    account.type,
+    account.subtype || (account.type === 'credit' ? 'Credit card' : account.type),
+    account.mask ? `••••${account.mask}` : null,
   ]
     .filter(Boolean)
     .join(' · ')
   return (
-    <div className={cn('flex items-center gap-2 py-3', !account.is_active && 'opacity-60')}>
+    <div className={cn('flex min-h-16 items-center gap-2 px-1 py-3 sm:px-4', !account.is_active && 'opacity-60')}>
       <div className="min-w-0 flex-1">
         {editing ? (
           <div className="flex items-center gap-2">
@@ -615,9 +629,9 @@ function AccountRow({
           </div>
         ) : (
           <>
-            <p className="truncate text-base font-medium text-foreground">{account.name}</p>
+            <p title={account.official_name ?? account.name} className="truncate text-sm font-medium text-foreground">{account.name}</p>
             {(meta || !account.is_active) && (
-              <p className="truncate text-xs text-muted-foreground">
+              <p className="truncate text-sm capitalize text-muted-foreground">
                 {meta}
                 {!account.is_active && (meta ? ' · Hidden from totals' : 'Hidden from totals')}
               </p>
@@ -625,39 +639,13 @@ function AccountRow({
           </>
         )}
       </div>
-      {!editing && (
-        <>
-          <button
-            type="button"
-            title={account.is_active ? 'Hide from totals' : 'Show in totals'}
-            aria-label={`${account.is_active ? 'Hide' : 'Show'} ${account.name}`}
-            onClick={() => onToggleActive(!account.is_active)}
-            disabled={busy}
-            className={cn(iconBtn, focusRing, 'disabled:opacity-60')}
-          >
-            {account.is_active ? (
-              <Eye aria-hidden className="h-4 w-4" />
-            ) : (
-              <EyeOff aria-hidden className="h-4 w-4" />
-            )}
-          </button>
-          <button
-            type="button"
-            title="Rename account"
-            aria-label={`Rename ${account.name}`}
-            onClick={onStartEdit}
-            disabled={busy}
-            className={cn(iconBtn, focusRing, 'disabled:opacity-60')}
-          >
-            <Pencil aria-hidden className="h-4 w-4" />
-          </button>
-        </>
-      )}
+      {!editing && <AccountActions account={account} onRename={onStartEdit} onActive={onToggleActive} busy={busy} />}
     </div>
   )
 }
 
 function AccountsSection({
+  select,
   onBack,
   addBank,
   reconnectBank,
@@ -667,11 +655,19 @@ function AccountsSection({
   addBank: () => void
   reconnectBank: (itemId: string) => void
   highlightSetup?: boolean
+  select: (section: Section) => void
 }) {
+  const [bankPrefs] = useReviewPrefs()
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000)
+    return () => window.clearInterval(timer)
+  }, [])
+
   const queryClient = useQueryClient()
-  const { data: items = [] } = usePlaidItems()
+  const { data: items = [], isLoading: loadingBanks, isError: bankError } = usePlaidItems()
   // Include hidden accounts so they can be unhidden here.
-  const { data: accounts = [] } = useQuery({
+  const { data: accounts = [], isLoading: loadingAccounts, isError: accountError } = useQuery({
     queryKey: [...sbKeys.accounts, 'all'],
     queryFn: () => accts.fetchAccounts({ includeInactive: true }),
   })
@@ -732,92 +728,103 @@ function AccountsSection({
     rename.mutate({ id: editingId, name })
   }
 
-  return (
-    <SectionView title="Accounts" onBack={onBack}>
-      <div className="space-y-6">
-        <PlaidCredentialsCard highlight={highlightSetup} />
-        <section className="card-surface p-2 md:p-3">
-          <div className="space-y-1">
-            <SettingsRow
-              icon={<Plus aria-hidden className="h-5 w-5" />}
-              label="Add a bank"
-              meta="Plaid"
-              onClick={addBank}
-            />
-            <SettingsRow
-              icon={<Pencil aria-hidden className="h-5 w-5" />}
-              label="Add manual account"
-              onClick={() => setManualOpen(true)}
-            />
-          </div>
-        </section>
-        {items.length === 0 ? (
-          <div className="card-surface rounded-xl border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
-            No banks linked yet.
-          </div>
-        ) : (
-          items.map((item) => (
-            <section key={item.id} className="card-surface p-6">
-              <div className="flex items-center gap-4">
-                <InstitutionLogo logo={item.institution_logo} className="h-10 w-10 shrink-0" />
-                <div className="min-w-0 flex-1">
-                  <h3 className="truncate text-lg font-medium leading-7 text-foreground">
-                    {item.institution_name ?? 'Bank'}
-                  </h3>
-                  {item.last_synced_at && (
-                    <p className="text-xs text-muted-foreground">
-                      Synced {formatShortDate(item.last_synced_at)}
-                    </p>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  title="Reconnect"
-                  aria-label={`Reconnect ${item.institution_name ?? 'bank'}`}
-                  onClick={() => reconnectBank(item.id)}
-                  className={cn(iconBtn, focusRing)}
-                >
-                  <Plug aria-hidden className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  title="Disconnect"
-                  aria-label={`Disconnect ${item.institution_name ?? 'bank'}`}
-                  onClick={() =>
-                    setConfirmDeleteBank({
-                      id: item.id,
-                      name: item.institution_name ?? 'this bank',
-                    })
-                  }
-                  className={cn(
-                    iconBtn,
-                    focusRing,
-                    'hover:bg-destructive/10 hover:text-destructive',
-                  )}
-                >
-                  <Trash2 aria-hidden className="h-4 w-4" />
-                </button>
-              </div>
-              <div className="mt-2 divide-y divide-border">
-                {(accountsByItem.get(item.id) ?? []).map((a) => (
-                  <AccountRow
-                    key={a.id}
-                    account={a}
-                    editing={editingId === a.id}
-                    draftName={draftName}
-                    onDraftChange={setDraftName}
-                    onStartEdit={() => startEdit(a)}
-                    onCancelEdit={() => setEditingId(null)}
-                    onSaveEdit={saveEdit}
-                    onToggleActive={(active) => setActive.mutate({ id: a.id, active })}
-                    busy={busy}
-                  />
-                ))}
-              </div>
-            </section>
-          ))
-        )}
+  const detached = accounts.filter(a => !a.plaid_item_id || !items.some(item => item.id === a.plaid_item_id))
+  function row(a: Account) {
+    return (
+      <AccountRow key={a.id} account={a} editing={editingId === a.id}
+        draftName={draftName} onDraftChange={setDraftName}
+        onStartEdit={() => startEdit(a)} onCancelEdit={() => setEditingId(null)}
+        onSaveEdit={saveEdit} onToggleActive={active => setActive.mutate({ id: a.id, active })}
+        busy={busy} />
+    )
+  }
 
+  return (
+    <div className="grid min-w-0 gap-5 pt-5 lg:grid-cols-[minmax(160px,18%)_minmax(0,1fr)]">
+      <aside aria-label="Settings sections" className="hidden space-y-1 text-sm lg:block">
+        <button className="mb-2 flex items-center gap-3 px-3 py-2 font-semibold" onClick={onBack}>
+          <ArrowLeft className="h-4 w-4" />Settings
+        </button>
+        {SECTIONS.map(({ id, label, Icon }) => (
+          <button type="button" key={id} aria-current={id === 'accounts' ? 'page' : undefined}
+            className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-left hover:bg-muted aria-[current=page]:bg-primary/10 aria-[current=page]:font-semibold aria-[current=page]:text-primary"
+            onClick={() => select(id)}>
+            <Icon className="h-[18px] w-[18px]" />{label}
+          </button>
+        ))}
+      </aside>
+      <div className="min-w-0 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <button type="button" onClick={onBack} className="mb-2 flex items-center gap-2 text-sm lg:hidden">
+              <ArrowLeft className="h-4 w-4" />Settings
+            </button>
+            <h1 className="text-2xl font-semibold">Accounts</h1>
+            <p className="text-sm text-muted-foreground">Manage your financial institutions and accounts</p>
+          </div>
+          <div className="flex gap-2">
+            <Button variant="outline" size="sm" onClick={() => setManualOpen(true)}>Manual account</Button>
+            <Button size="sm" className="gap-2" onClick={addBank}><Plus className="h-4 w-4" />Account</Button>
+          </div>
+        </div>
+        {highlightSetup && <PlaidCredentialsCard highlight />}
+        <div className="space-y-4">
+            {bankError ? (
+              <p className="p-5 text-sm text-destructive">Could not load bank connections.</p>
+            ) : loadingBanks ? (
+              <p className="p-5 text-sm text-muted-foreground">Loading connections…</p>
+            ) : items.length === 0 ? (
+              <p className="p-5 text-sm text-muted-foreground">No banks linked yet.</p>
+            ) : [...items].sort((a, b) =>
+              (a.institution_name ?? '').localeCompare(b.institution_name ?? '') || a.id.localeCompare(b.id)
+            ).map((item) => {
+              const linked = accountsByItem.get(item.id) ?? []
+              const name = bankPrefs.institutionNames?.[item.id] || item.institution_name || 'Bank'
+              const peers = items.filter((i) => i.institution_name === item.institution_name)
+                .map((i) => i.id).sort((a, b) => a.localeCompare(b))
+              const label = peers.length > 1 ? `${name} · ${peers.indexOf(item.id) + 1}` : name
+              const health = item.sync_issue === 'reconnect' && !item.is_syncing
+                ? 'Sign-in required. Open the login menu and choose Reset connection.' : bankHealth(item, now)
+              const elapsed = item.last_synced_at ? Math.max(0, Math.floor((now - Date.parse(item.last_synced_at)) / 60000)) : null
+              const updated = elapsed == null ? 'Not synced yet' : elapsed < 1 ? 'Updated just now'
+                : elapsed < 60 ? `Updated ${elapsed} min ago` : elapsed < 1440 ? `Updated ${Math.floor(elapsed / 60)} hr ago`
+                : 'Updated ' + new Date(item.last_synced_at!).toLocaleDateString()
+              return (
+                <section key={item.id} className="rounded-2xl border bg-card p-3 shadow-sm sm:p-4" aria-label={label}>
+                  <div className="flex items-center gap-2 sm:gap-4">
+                    <InstitutionLogo logo={item.institution_logo} className="h-10 w-10 sm:h-12 sm:w-12" />
+                    <div className="min-w-0 flex-1">
+                      <h3 className="break-words text-base font-semibold sm:text-lg">{label}</h3>
+                      <p className="text-sm text-muted-foreground">
+                        {accountError ? 'Accounts unavailable' : loadingAccounts ? 'Loading accounts…'
+                          : `${linked.length} ${linked.length === 1 ? 'account' : 'accounts'}`} · Plaid
+                      </p>
+                      <p className="text-xs text-muted-foreground sm:hidden">{updated}</p>
+                    </div>
+                    <span title={item.last_synced_at ? new Date(item.last_synced_at).toLocaleString() : undefined}
+                      className={cn('hidden rounded-md px-2 py-1 text-xs sm:block', health || !item.last_synced_at
+                        ? 'bg-muted text-muted-foreground' : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300')}>{updated}</span>
+                    <BankActions linked={linked} label={label} item={item} reconnect={() => reconnectBank(item.id)}
+                      disconnect={() => setConfirmDeleteBank({ id: item.id, name: label })} />
+                  </div>
+                  {health && <p className="mt-3 rounded-md bg-muted px-3 py-2 text-sm font-medium">{health}</p>}
+                  <div className="mt-3 divide-y divide-border sm:mx-2">{linked.map(row)}</div>
+                </section>
+              )
+            })}
+          {!bankError && !loadingBanks && detached.length > 0 && (
+            <section className="rounded-2xl border bg-card p-4 shadow-sm">
+              <h3 className="text-lg font-semibold">Manual and disconnected accounts</h3>
+              <div className="mt-3 divide-y divide-border">{detached.map(row)}</div>
+            </section>
+          )}
+        </div>
+        {!highlightSetup && (
+          <details className="rounded-xl border bg-card p-4">
+            <summary className="cursor-pointer font-medium">Plaid developer credentials</summary>
+            <PlaidCredentialsCard />
+          </details>
+        )}
       </div>
 
       <NewAccountDialog open={manualOpen} onOpenChange={setManualOpen} />
@@ -825,8 +832,8 @@ function AccountsSection({
       <ConfirmDialog
         open={!!confirmDeleteBank}
         title={`Disconnect ${confirmDeleteBank?.name ?? 'bank'}?`}
-        message={`This permanently removes your ${confirmDeleteBank?.name ?? 'bank'} connection and deletes ALL accounts and transactions imported from it — checking, savings, credit cards, and any other accounts under that login. This cannot be undone.\n\nTo hide just one account while keeping the others, use the eye button on the account above instead.`}
-        confirmLabel="Disconnect & delete everything"
+        message="This stops syncing all accounts under this login and marks them inactive. PocketLens keeps your imported transactions and edits."
+        confirmLabel="Disconnect and keep history"
         onConfirm={() => {
           if (!confirmDeleteBank) return
           toast.promise(deleteItem.mutateAsync(confirmDeleteBank.id), {
@@ -838,7 +845,7 @@ function AccountsSection({
         }}
         onCancel={() => setConfirmDeleteBank(null)}
       />
-    </SectionView>
+    </div>
   )
 }
 
@@ -1100,7 +1107,7 @@ function RuleDialog({
       maxAmount: maxAmount.trim() === '' ? null : Number(maxAmount),
     }
     try {
-      if (rule) await cats.updateRule(rule.id, payload)
+      if (rule) await cats.updateRule(rule.id, { ...payload, imported: !!rule.match_terms })
       else await cats.addRule(payload)
       void queryClient.invalidateQueries({ queryKey: sbKeys.rules })
       toast.success(rule ? 'Rule updated' : 'Rule added')
@@ -1219,8 +1226,13 @@ function RulesSection({ onBack }: { onBack: () => void }) {
     void queryClient.invalidateQueries({ queryKey: sbKeys.rules })
   }
 
+  const { data: ruleAccounts = [] } = useAccounts()
   function ruleBadges(rule: CategoryRule) {
     const badges: string[] = []
+    if (rule.import_record) badges.push('Simplifi')
+    if (rule.match_source === 'statement') badges.push('Statement · all terms')
+    if (rule.match_source === 'payee') badges.push('Payee · all terms')
+    if (rule.match_account_id) badges.push(ruleAccounts.find(a=>a.id===rule.match_account_id)?.name ?? 'One account')
     if (rule.direction === 'in') badges.push('Money in')
     if (rule.direction === 'out') badges.push('Money out')
     if (rule.min_amount != null) badges.push(`≥ $${rule.min_amount}`)
@@ -1232,6 +1244,22 @@ function RulesSection({ onBack }: { onBack: () => void }) {
   return (
     <SectionView title="Rules" onBack={onBack}>
       <div className="space-y-6">
+        <p className="text-sm text-muted-foreground">Your rules take priority, followed by learned merchant choices and Plaid categories. When AI is enabled, it checks remaining posted transactions. Uncertain matches stay in Uncategorized for review.</p>
+        {rules.some(r => r.import_record) && (
+          <details className="card-surface p-4 text-sm">
+            <summary className="cursor-pointer font-medium">
+              Simplifi · {rules.filter(r => r.import_record && r.import_status === 'active').length} active · {rules.filter(r => r.import_record && r.import_status !== 'active').length} paused
+            </summary>
+            <p className="my-3">Paused rules cannot change transactions. Duplicate copies are retained for reference.</p>
+            {rules.filter(r => r.import_record && r.import_status !== 'active').map(r => (
+              <p className="border-t py-2" key={r.id}>
+                <strong>{r.import_status === 'account' ? 'Account needed' : r.import_status === 'duplicate' ? 'Duplicate' : 'Conflicting category'}</strong>
+                {' · '}{r.keyword} → {r.import_record?.category} {r.import_record?.account && (' · ' + r.import_record.account)}
+              </p>
+            ))}
+          </details>
+        )}
+        <RuleImport categories={allCats} rules={rules} refresh={invalidateRules} />
         <section className="card-surface p-2 md:p-3">
           {rules.length === 0 ? (
             <p className="px-4 py-8 text-center text-sm text-muted-foreground">
@@ -1239,7 +1267,7 @@ function RulesSection({ onBack }: { onBack: () => void }) {
             </p>
           ) : (
             <div className="divide-y divide-border">
-              {rules.map((rule) => (
+              {rules.filter(r => !r.import_status || r.import_status === 'active').map((rule) => (
                 <div key={rule.id} className="flex items-center gap-3 px-2 py-3">
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-base font-medium text-foreground">
@@ -1377,8 +1405,8 @@ const NOTIF_ROWS: NotifRowDef[] = [
     fallbackDays: 7,
   },
   {
-    label: 'Signup bonus deadline reminders',
-    desc: 'Remind me before a bonus spend deadline',
+    label: 'Signup bonus alerts',
+    desc: 'Alert me when a refund drops spend below target, even after receipt. The lead time applies to deadline reminders only.',
     enabledKey: 'notify_bonus_enabled',
     daysKey: 'notify_bonus_days',
     fallbackDays: 14,
@@ -1476,6 +1504,7 @@ function NotificationsSection({ onBack }: { onBack: () => void }) {
 
   return (
     <SectionView title="Notifications" onBack={onBack}>
+      <div className="mb-6"><Notifications /></div>
       <div className="space-y-6">
         <section className="card-surface px-4 py-2">
           {NOTIF_ROWS.map((row) => (
@@ -1546,6 +1575,7 @@ function AiSection({ onBack }: { onBack: () => void }) {
   const provider = profile?.ai_provider ?? 'jev'
   const threshold = profile?.ai_confidence_threshold ?? 0.7
 
+  const qc = useQueryClient()
   async function runNow() {
     setRunning(true)
     try {
@@ -1554,12 +1584,14 @@ function AiSection({ onBack }: { onBack: () => void }) {
         toast.error('Could not reach the backend')
         return
       }
-      if (stats.status === 'disabled') toast('AI categorization is disabled')
+      if (stats.rules_applied || stats.ai_applied || stats.from_cache)
+        await qc.invalidateQueries({ queryKey: ['sb'] })
+      if (stats.status === 'disabled') toast(`AI off · ${stats.rules_applied} categorized · ${stats.needs_review} need review`)
       else if (stats.status === 'misconfigured')
         toast.error('AI provider is misconfigured — check the backend API key')
       else
         toast.success(
-          `Checked ${stats.checked}: ${stats.rules_applied} by rules, ${stats.from_cache} cached, ` +
+          `Checked ${stats.checked}: ${stats.rules_applied} by rules, memory or Plaid, ${stats.from_cache} cached, ` +
             `${stats.ai_applied} by AI, ${stats.needs_review} need review`,
         )
     } catch {
@@ -1675,15 +1707,16 @@ function AiSection({ onBack }: { onBack: () => void }) {
 
 function DataSection({ onBack }: { onBack: () => void }) {
   const navigate = useNavigate()
-  const { data: accounts = [] } = useAccounts()
   const [exporting, setExporting] = useState(false)
 
   async function exportAll() {
     setExporting(true)
     try {
-      const txns = await fetchTransactionsRange('2000-01-01', '2100-01-01', {
-        includeExcluded: true,
-      })
+      // Export can be clicked before the account cache has loaded.
+      const [txns, accounts] = await Promise.all([
+        fetchTransactionsRange('2000-01-01', '2100-01-01', { includeExcluded: true }),
+        accts.fetchAccounts({ includeInactive: true }),
+      ])
       const accountsById = new Map(accounts.map((a) => [a.id, { name: a.name }]))
       const stamp = new Date().toISOString().slice(0, 10)
       downloadCsv(`transactions-${stamp}.csv`, transactionsToCsv(txns, accountsById))

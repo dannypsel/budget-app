@@ -1,5 +1,6 @@
 // Mirrors PocketLens/Services/TransactionService.swift. Direct PostgREST.
 
+import { withTransferPeers } from './transfers'
 import { supabase } from '@/lib/supabase'
 import { monthBounds } from '@/lib/dates'
 import { fetchCategories, fetchRules } from './categories'
@@ -60,7 +61,7 @@ export async function fetchTransactions(
     // id breaks effective_date ties so pages can't skip or repeat rows
     return q.order('effective_date', { ascending: false }).order('id').range(from, to)
   })
-  return rows as unknown as Transaction[]
+  return withTransferPeers(rows as unknown as Transaction[])
 }
 
 /** Transactions in an arbitrary [startISO, endISO] range (inclusive), filtered+ordered
@@ -82,7 +83,7 @@ export async function fetchTransactionsRange(
     // id breaks date ties so pages can't skip or repeat rows
     return q.order(col, { ascending: false }).order('id').range(from, to)
   })
-  return rows as unknown as Transaction[]
+  return withTransferPeers(rows as unknown as Transaction[])
 }
 
 /** Transactions in the last `days` days (Home recent list). */
@@ -99,7 +100,7 @@ export async function fetchRecent(days: number): Promise<Transaction[]> {
       .order('id')
       .range(from, to),
   )
-  return rows as unknown as Transaction[]
+  return withTransferPeers(rows as unknown as Transaction[])
 }
 
 /** Max rows the search RPC returns in one call. The client applies category/tag
@@ -126,7 +127,7 @@ export async function searchTransactions(query: string): Promise<Transaction[]> 
     .in('id', ids)
     .order('effective_date', { ascending: false })
   if (res.error) throw res.error
-  return (res.data ?? []) as unknown as Transaction[]
+  return withTransferPeers((res.data ?? []) as unknown as Transaction[])
 }
 
 /** All transactions for a single account, newest first. Includes transfers/excluded rows
@@ -141,7 +142,7 @@ export async function fetchTransactionsByAccount(accountId: UUID): Promise<Trans
       .order('id')
       .range(from, to),
   )
-  return rows as unknown as Transaction[]
+  return withTransferPeers(rows as unknown as Transaction[])
 }
 
 /** Pass `month` to scope the queue to that calendar month (the banner + review flow the
@@ -266,13 +267,13 @@ export interface ManualTransactionInput {
   notes?: string | null
 }
 
-export async function createManualTransaction(input: ManualTransactionInput): Promise<void> {
+export async function createManualTransaction(input: ManualTransactionInput): Promise<string> {
   const slug = input.merchant
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 40)
-  const { error } = await supabase.from('transactions').insert({
+  const { data,error } = await supabase.from('transactions').insert({
     plaid_transaction_id: `manual:${input.accountId}:${input.date}:${Math.round(input.amount * 100)}:${slug}:${Date.now()}`,
     account_id: input.accountId,
     date: input.date,
@@ -282,8 +283,9 @@ export async function createManualTransaction(input: ManualTransactionInput): Pr
     category_id: input.categoryId ?? null,
     pending: input.pending ?? false,
     notes: input.notes ?? null,
-  })
+  }).select('id').single()
   if (error) throw error
+  return data.id
 }
 
 /** Set a category WITHOUT learning (bulk/auto application). */
@@ -433,47 +435,50 @@ export function chunk<T>(arr: T[], size: number): T[][] {
  *  to ≤200 ids), instead of one round-trip per txn. Mirrors iOS
  *  CategoryRulesView.autoCategorize(). */
 export async function autoCategorizeUncategorized(): Promise<number> {
-  const [uncategorized, memory, rules, categories] = await Promise.all([
-    fetchUncategorized(),
-    fetchMerchantMemory(),
-    fetchRules(),
-    fetchCategories(),
+  const [uncategorized, memory, rules, categories, accounts] = await Promise.all([
+    fetchUncategorized(), fetchMerchantMemory(), fetchRules(),
+    fetchCategories({includeInactive:true}), supabase.from('accounts').select('id,type'),
   ])
-  // Group matched txn ids by the category they matched (in-memory, fast). A
-  // conditional rule can also flag a reimbursement — collected separately
-  // and written in its own bulk pass, since it's an orthogonal action.
-  const byCategory = new Map<UUID, UUID[]>()
-  const reimburseIds: UUID[] = []
-  const touched = new Set<UUID>()
+  if (accounts.error) throw accounts.error
+  const types = new Map<string,string>(accounts.data.map(a => [a.id,a.type]))
+  const credits = uncategorized.filter(t => t.amount < 0)
+  const dates = credits.map(t => t.date).sort()
+  const purchases = dates.length ? (await fetchAllPages((from,to) =>
+    supabase.from('transactions').select('account_id,date,amount,merchant_name,description,category_id,categories(kind),transaction_splits(id)')
+      .gt('amount',0).eq('pending',false).eq('hidden',false).eq('exclude_from_totals',false)
+      .is('transfer_group_id',null)
+      .gte('date',new Date(Date.parse(dates[0])-180*86400000).toISOString().slice(0,10))
+      .lte('date',dates[dates.length-1]).order('id').range(from,to)
+  )) as Transaction[] : []
+  // Persist the category and its accounting flags together, guarded against manual edits.
+  const groups = new Map<string, {patch: Partial<Transaction>; ids: UUID[]}>()
   for (const txn of uncategorized) {
-    const { categoryId, setReimbursement } = resolveCategorization(txn, memory, rules, categories)
-    if (categoryId) {
-      const ids = byCategory.get(categoryId)
-      if (ids) ids.push(txn.id)
-      else byCategory.set(categoryId, [txn.id])
-      touched.add(txn.id)
-    }
-    if (setReimbursement) {
-      reimburseIds.push(txn.id)
-      touched.add(txn.id)
-    }
+    const {categoryId,setReimbursement,exclude} = resolveCategorization(
+      txn,memory,rules,categories,types.get(txn.account_id),purchases)
+    if (!categoryId && (!setReimbursement || txn.is_reimbursement)) continue
+    const patch: Partial<Transaction> = {}
+    if (categoryId) patch.category_id = categoryId
+    if (exclude) {
+      patch.exclude_from_totals = true
+      patch.is_reimbursement = false
+    } else if (setReimbursement) patch.is_reimbursement = true
+    const key = JSON.stringify(patch)
+    if (!groups.has(key)) groups.set(key,{patch,ids:[]})
+    groups.get(key)!.ids.push(txn.id)
   }
-  // One bulk write per category (chunked), not one per txn.
-  for (const [catId, ids] of byCategory) {
-    for (const batch of chunk(ids, AUTO_CATEGORIZE_CHUNK)) {
-      const { error } = await supabase.from('transactions').update({ category_id: catId }).in('id', batch)
+  let updated = 0
+  for (const {patch,ids} of groups.values()) {
+    for (const batch of chunk(ids,AUTO_CATEGORIZE_CHUNK)) {
+      let query = supabase.from('transactions').update(patch).is('category_id',null)
+        .is('transfer_group_id',null).eq('hidden',false).eq('exclude_from_totals',false)
+        .eq('pending',false).in('id',batch)
+      if (patch.exclude_from_totals) query = query.eq('transfer_opt_out',false)
+      const {error,data} = await query.select('id')
       if (error) throw error
+      updated += data.length
     }
   }
-  // Then flag reimbursements (the category set above is the one each offsets).
-  for (const batch of chunk(reimburseIds, AUTO_CATEGORIZE_CHUNK)) {
-    const { error } = await supabase
-      .from('transactions')
-      .update({ is_reimbursement: true })
-      .in('id', batch)
-    if (error) throw error
-  }
-  return touched.size
+  return updated
 }
 
 // ── CSV import (WEB-12) ────────────────────────────────────────────────────
@@ -481,6 +486,7 @@ export async function autoCategorizeUncategorized(): Promise<number> {
 /** One parsed CSV line ready to insert. `amount` already in DB convention
  *  (positive = spend, negative = income); `categoryId` optional auto-guess. */
 export interface ImportRow {
+  sourceAccount?: string
   date: string // yyyy-MM-dd
   amount: number
   merchant: string
@@ -515,6 +521,9 @@ export async function importTransactions(
   accountId: UUID,
   rows: ImportRow[],
 ): Promise<ImportResult> {
+  const source = rows[0]?.sourceAccount
+  if (rows.some(r => r.sourceAccount !== source))
+    throw new Error('Choose one source account per import.')
   const seen = new Map<string, number>()
   const payload = rows.map((r) => {
     const key = `${r.date}|${Math.round(r.amount * 100)}|${r.merchant.toLowerCase()}`
@@ -522,6 +531,7 @@ export async function importTransactions(
     seen.set(key, occ + 1)
     return {
       plaid_transaction_id: syntheticId(accountId, r, occ),
+      import_source_account: source ?? null,
       account_id: accountId,
       date: r.date,
       amount: r.amount,
@@ -532,18 +542,13 @@ export async function importTransactions(
     }
   })
 
-  // Chunk to keep request bodies reasonable for large statements.
-  const CHUNK = 500
-  let inserted = 0
-  for (let i = 0; i < payload.length; i += CHUNK) {
-    const slice = payload.slice(i, i + CHUNK)
-    const { data, error } = await supabase
-      .from('transactions')
-      .upsert(slice, { onConflict: 'plaid_transaction_id', ignoreDuplicates: true })
-      .select('id')
-    if (error) throw error
-    inserted += data?.length ?? 0
-  }
+  // One statement per selection. A conflict late in the file must roll
+  // back the entire import. Count without returning a capped row set.
+  if (!payload.length) return { inserted: 0, duplicates: 0 }
+  const { count, error } = await supabase.from('transactions')
+    .upsert(payload, { onConflict: 'plaid_transaction_id', ignoreDuplicates: true, count: 'exact' })
+  if (error) throw error
+  const inserted = count ?? 0
   return { inserted, duplicates: rows.length - inserted }
 }
 

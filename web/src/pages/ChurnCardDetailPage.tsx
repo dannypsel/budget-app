@@ -1,7 +1,10 @@
+import { monitorFor } from '@/lib/bonusMonitor'
+import { useReviewPrefs } from '@/lib/reviewPrefs'
+import { cardIsClosed } from '@/lib/cardStatus'
 // Card detail — one churn card's bonuses, credits, fees, and cancel-by date.
 // Bonus progress counts real transactions on the card's linked account in the
 // bonus window (COALESCE(spend_start_date, opened_date) → spend_by_date): only
-// positive outflow amounts, excluding hidden/transfer rows. When no account is
+// posted and pending purchases less refunds, excluding recognized benefit credits. When no account is
 // linked, progress shows as untracked and the card links to /accounts.
 
 import { useMemo, useState } from 'react'
@@ -20,9 +23,11 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { ProgressBar } from '@/components/finance/ProgressBar'
+import { cardAccountLabel } from '@/lib/cardLinks'
+import { DetectedCredits } from './DetectedCredits'
 import { CardDialog } from './ChurningPage'
 import {
-  useAccounts,
+  useCardAccounts,
   useBonusQualifyingSpend,
   useChurnBonuses,
   useChurnCard,
@@ -73,17 +78,15 @@ export default function ChurnCardDetailPage() {
   const { data: card, isLoading } = useChurnCard(cardId ?? null)
   const { data: bonuses = [] } = useChurnBonuses(cardId ?? null)
   const { data: credits = [] } = useChurnCredits(cardId ?? null)
-  const { data: accounts = [] } = useAccounts()
+  const { data: accounts = [] } = useCardAccounts()
   const [editOpen, setEditOpen] = useState(false)
   const [bonusDialog, setBonusDialog] = useState<{ bonus: ChurnBonus | null } | null>(null)
   const [creditDialog, setCreditDialog] = useState<{ credit: ChurnCredit | null } | null>(null)
   const deleteCard = useDeleteChurnCard()
   const [confirmDelete, setConfirmDelete] = useState(false)
 
-  const accountName = useMemo(
-    () => accounts.find((a) => a.id === card?.account_id)?.name ?? null,
-    [accounts, card],
-  )
+  const [{ closed }] = useReviewPrefs()
+  const account = accounts.find(a => a.id === card?.account_id)
 
   if (isLoading) return <p className="pt-8 text-sm text-muted-foreground">Loading card…</p>
   if (!card) {
@@ -189,7 +192,7 @@ export default function ChurnCardDetailPage() {
           <div>
             <dt className="eyebrow mb-0.5">Linked account</dt>
             <dd className="text-sm font-semibold text-foreground">
-              {accountName ?? 'Not linked'}
+              {account ? cardAccountLabel(account) : card.account_id ? 'Linked account unavailable' : 'Not linked'}
             </dd>
           </div>
         </dl>
@@ -206,6 +209,15 @@ export default function ChurnCardDetailPage() {
         )}
       </section>
 
+      {cardIsClosed(card, closed) ? (
+        <section className="card-surface p-6 space-y-3">
+          <h2 className="text-xl font-medium">Closed</h2>
+          <p>Bonus tracking, benefits and reminders are paused. Reopen this account in Accounts to resume.</p>
+          <Link className="text-primary" to={'/accounts/' + card.account_id}>View transaction history →</Link>
+          {bonuses.map(b => <p key={b.id}>{b.description} · {b.status === 'in_progress' ? 'Paused' : b.status}</p>)}
+          {credits.map(c => <p key={c.id}>{c.credit_name} · {formatCurrency(Number(c.used_amount))} recorded</p>)}
+        </section>
+      ) : <>
       {/* Bonuses */}
       <section className="card-surface p-6">
         <div className="mb-4 flex items-center justify-between">
@@ -242,18 +254,16 @@ export default function ChurnCardDetailPage() {
             Add
           </Button>
         </div>
-        {credits.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            No credits tracked — add airline, dining, streaming, or other recurring card credits.
-          </p>
-        ) : (
-          <ul className="space-y-4">
-            {credits.map((c) => (
-              <CreditRow key={c.id} credit={c} onEdit={() => setCreditDialog({ credit: c })} />
-            ))}
-          </ul>
-        )}
+        <DetectedCredits
+          card={card}
+          saved={credits}
+          renderSaved={(c) => (
+            <CreditRow key={c.id} credit={c} onEdit={() => setCreditDialog({ credit: c })} />
+          )}
+        />
       </section>
+
+      </>}
 
       {editOpen && (
         <CardDialog open card={card} onOpenChange={setEditOpen} />
@@ -288,21 +298,24 @@ function BonusRow({
   onEdit: () => void
 }) {
   const window = bonusWindow(card, bonus)
-  const { data: qualifyingSpend = 0 } = useBonusQualifyingSpend(
+  const { data: qualifyingSpend = 0, isLoading: loadingSpend, isError: spendError } = useBonusQualifyingSpend(
     card.account_id,
     window?.start ?? null,
     window?.end ?? null,
     card.annual_fee,
   )
+  const watch = monitorFor(card,bonus)
+  const net = watch?.late_ids.length ? watch.spend_cents / 100 : qualifyingSpend
   const progress = useMemo(
-    () => bonusProgress(bonus, qualifyingSpend),
-    [bonus, qualifyingSpend],
+    () => bonusProgress(bonus, net),
+    [bonus, net],
   )
   const updateBonus = useUpdateChurnBonus()
   const deleteBonus = useDeleteChurnBonus()
   const [confirmDelete, setConfirmDelete] = useState(false)
   const tracked = card.account_id != null && window != null
 
+  const spendMet = bonus.status === 'in_progress' && tracked && !loadingSpend && !spendError && progress.required > 0 && progress.remaining === 0
   const cycleStatus = (next: ChurnBonusStatus) =>
     updateBonus.mutate({ id: bonus.id, patch: { status: next } })
 
@@ -319,16 +332,16 @@ function BonusRow({
         <span
           className={cn(
             'shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold',
-            bonus.status === 'completed' && 'bg-income/10 text-income',
+            (bonus.status === 'completed' || spendMet) && 'bg-income/10 text-income',
             bonus.status === 'failed' && 'bg-destructive/10 text-destructive',
-            bonus.status === 'in_progress' && 'bg-secondary-container text-on-secondary-container',
+            bonus.status === 'in_progress' && !spendMet && 'bg-secondary-container text-on-secondary-container',
           )}
         >
-          {STATUS_LABEL[bonus.status]}
+          {watch?.at_risk && progress.remaining > 0 ? (bonus.status === 'completed' ? 'Received · At risk' : 'At risk') : spendMet ? '✓ Spend met' : bonus.status === 'completed' ? '✓ SUB complete' : STATUS_LABEL[bonus.status]}
         </span>
       </div>
 
-      {tracked ? (
+      {tracked && (spendError || loadingSpend) ? <p>{spendError ? "Spend unavailable" : "Loading spend…"}</p> : tracked ? (
         <div className="mt-3">
           <ProgressBar
             value={Math.min(100, progress.fraction * 100)}
@@ -337,17 +350,17 @@ function BonusRow({
           />
           <div className="mt-1.5 flex items-center justify-between text-xs text-muted-foreground">
             <span className="tabular-nums">
-              {formatCurrency(progress.spent)} of {formatCurrency(progress.required)} ·{' '}
+              {formatCurrency(progress.spent)} of {formatCurrency(progress.required)} including pending ·{' '}
               {formatCurrency(progress.remaining)} left
             </span>
             <span
               className={cn(
                 'font-semibold tabular-nums',
-                progress.daysLeft <= 14 && 'text-destructive',
+                progress.remaining>0 && progress.daysLeft <= 14 && 'text-destructive',
               )}
             >
-              {progress.daysLeft < 0
-                ? 'Window passed'
+              {progress.remaining===0 ? 'Target reached' : progress.daysLeft < 0
+                ? 'Window ended · verify bonus'
                 : progress.daysLeft === 0
                   ? 'Ends today'
                   : `${progress.daysLeft}d left`}
@@ -371,7 +384,7 @@ function BonusRow({
               onClick={() => cycleStatus('completed')}
               disabled={updateBonus.isPending}
             >
-              Mark complete
+              Confirm bonus received
             </Button>
             <Button
               variant="ghost"
@@ -450,6 +463,12 @@ export function CreditRow({
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [logging, setLogging] = useState(false)
   const [logAmount, setLogAmount] = useState('')
+  const [usageDialogOpen, setUsageDialogOpen] = useState(false)
+  const [usageAmount, setUsageAmount] = useState(String(usedAmount || fullAmount))
+  const [usageDate, setUsageDate] = useState(() => {
+    const date = credit.used_at ? new Date(credit.used_at) : new Date()
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+  })
   // The latest transaction auto-detection matched (for the subtext link).
   const { data: detectedTxn } = useTransaction(
     credit.detection_source === 'auto' ? credit.detected_transaction_id : null,
@@ -469,6 +488,30 @@ export function CreditRow({
       },
     })
     toast.success(`"${credit.credit_name}" marked used`)
+  }
+
+  async function saveUsage() {
+    const amount = Math.round(Number(usageAmount) * 100) / 100
+    if (!Number.isFinite(amount) || amount <= 0 || amount > fullAmount) {
+      toast.error(`Enter an amount between $0.01 and ${formatCurrency(fullAmount)}`)
+      return
+    }
+    if (!usageDate) {
+      toast.error('Choose when the credit was used')
+      return
+    }
+    await updateCredit.mutateAsync({
+      id: credit.id,
+      patch: {
+        used_amount: amount,
+        detection_source: 'manual',
+        used_at: new Date(`${usageDate}T12:00:00`).toISOString(),
+        detected_transaction_id: null,
+        detected_transaction_ids: [],
+      },
+    })
+    setUsageDialogOpen(false)
+    toast.success(`Recorded ${formatCurrency(amount)} used for "${credit.credit_name}"`)
   }
 
   async function logSpend() {
@@ -567,6 +610,12 @@ export function CreditRow({
         </p>
       )}
 
+      {usedAmount > 0 && credit.used_at && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          {credit.detection_source === 'manual' ? 'Recorded' : 'Matched'} {formatShortDate(credit.used_at)}
+        </p>
+      )}
+
       <p className="mt-2 text-xs text-muted-foreground">
         {manuallyTracked ? (
           'Manual tracking · auto-detect paused (Reset to resume)'
@@ -608,6 +657,19 @@ export function CreditRow({
             </Button>
           </>
         )}
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            setUsageAmount(String(usedAmount || fullAmount))
+            const date = credit.used_at ? new Date(credit.used_at) : new Date()
+            setUsageDate(`${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`)
+            setUsageDialogOpen(true)
+          }}
+          disabled={updateCredit.isPending}
+        >
+          {usedAmount > 0 ? 'Edit usage' : 'Record used'}
+        </Button>
         {usedAmount > 0 && (
           <Button variant="outline" size="sm" onClick={() => void resetUsage()} disabled={updateCredit.isPending}>
             Reset
@@ -665,6 +727,42 @@ export function CreditRow({
           )}
         </div>
       </div>
+      <Dialog open={usageDialogOpen} onOpenChange={setUsageDialogOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Record credit usage</DialogTitle>
+          </DialogHeader>
+          <div className="grid gap-4 py-2">
+            <p className="text-sm text-muted-foreground">{credit.credit_name} · up to {formatCurrency(fullAmount)}</p>
+            <div className="grid gap-2">
+              <Label htmlFor={`credit-used-amount-${credit.id}`}>Amount used</Label>
+              <Input
+                id={`credit-used-amount-${credit.id}`}
+                type="number"
+                min="0.01"
+                max={fullAmount}
+                step="0.01"
+                value={usageAmount}
+                onChange={(event) => setUsageAmount(event.target.value)}
+              />
+            </div>
+            <div className="grid gap-2">
+              <Label htmlFor={`credit-used-date-${credit.id}`}>Date used</Label>
+              <Input
+                id={`credit-used-date-${credit.id}`}
+                type="date"
+                value={usageDate}
+                onChange={(event) => setUsageDate(event.target.value)}
+              />
+            </div>
+            <p className="text-xs text-muted-foreground">This sets the amount used for the current credit period and records the date for your history.</p>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setUsageDialogOpen(false)}>Cancel</Button>
+            <Button onClick={() => void saveUsage()} disabled={updateCredit.isPending}>Save usage</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </li>
   )
 }

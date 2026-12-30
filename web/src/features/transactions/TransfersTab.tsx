@@ -18,6 +18,7 @@ import {
 import { summarizeTransferGroup, type TransferGroupSummary } from '@/data/transfers'
 import { displayName, type Account, type Transaction, type UUID } from '@/types/domain'
 import { formatCurrency } from '@/lib/money'
+import { referenceFor } from '@/lib/transferRoute'
 import { formatShortDate } from '@/lib/dates'
 
 function headline(s: TransferGroupSummary): string {
@@ -138,7 +139,7 @@ export function TransfersTab({ month }: { month: Date }) {
                   </p>
                   {/* Supporting context in secondary style */}
                   <p className="truncate text-xs text-muted-foreground">
-                    {headline(s)}
+                    {oneSided && referenceFor(legs[0])?.account ? 'Simplifi reference · awaiting other side' : headline(s)}
                     {' · '}
                     {formatShortDate(s.date)}
                     {legs[0].transfer_kind === 'manual' ? ' · linked by you' : ''}

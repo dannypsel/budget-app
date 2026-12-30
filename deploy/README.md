@@ -15,6 +15,12 @@ One-time AWS setup plus the deploy script for the Lambda deployment model
 
 ## Deploy flow
 
+Production has one source of truth: the pushed `main` branch. Finish and review
+changes on a topic branch, merge them to `main`, then update a clean local
+checkout before deploying. `deploy.sh` checks that it is on `main`, fetches
+`origin/main`, requires the local commit to match it exactly, and refuses a
+dirty working tree. Do not deploy from a release branch or an unpushed commit.
+
 ```
 deploy.sh
   │

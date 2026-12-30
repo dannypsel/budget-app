@@ -1,3 +1,4 @@
+import { Documents } from './documents'
 import { describe, expect, it } from 'vitest'
 import { getBalanceMode, setBalanceMode, withPending } from './balancePref'
 
@@ -14,10 +15,14 @@ describe('withPending (Simplifi INCLUDE_PENDING)', () => {
   })
 
   it('defaults to including pending and remembers the bank-reported choice', () => {
-    localStorage.removeItem('pocketlens.balanceMode')
-    expect(getBalanceMode()).toBe('include-pending')
-    setBalanceMode('bank')
-    expect(getBalanceMode()).toBe('bank')
-    setBalanceMode('include-pending')
+    const docs = new Documents(
+      [],
+      async () => {},
+      () => {},
+    )
+    expect(getBalanceMode(docs)).toBe('include-pending')
+    setBalanceMode(docs, 'bank')
+    expect(getBalanceMode(docs)).toBe('bank')
+    setBalanceMode(docs, 'include-pending')
   })
 })

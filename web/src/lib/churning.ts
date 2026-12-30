@@ -183,18 +183,41 @@ export function parseKeywordList(input: string): string[] {
 
 /** Bonus spend: net of reimbursements — pure helpers. */
 
-/** A money-in row that is a bill payment (not a refund/credit): paying the
- *  card down is neither spend nor a reimbursement. Plaid marks these
- *  LOAN_PAYMENTS_CREDIT_CARD_PAYMENT; rows without a detail fall back to a
- *  name sniff for the usual e-payment phrasing. */
-export function isCardBillPayment(row: {
-  plaid_category_detail?: string | null
+type Categorized = { categories?: { name: string } | null }
+
+export function nonPurchaseCategory(row: Categorized) {
+  const name = row.categories?.name.trim().toLowerCase()
+  switch (name) {
+    case 'credit card payment':
+    case 'credit card payments':
+    case 'loan payment':
+    case 'loan principal':
+      return 'Payment'
+    case 'transfer':
+    case 'transfers':
+    case 'balance transfer':
+    case 'cash advance':
+      return 'Transfer'
+    case 'annual fee':
+    case 'membership fee':
+    case 'late fee':
+    case 'finance charge':
+    case 'atm fee':
+    case 'loan interest':
+    case 'credit card interest':
+    case 'interest charge':
+      return 'Fee'
+  }
+}
+
+/** Only use payment wording when the user has no category assigned. */
+export function isCardBillPayment(row: Categorized & {
   merchant_name?: string | null
   description?: string | null
 }): boolean {
-  if (row.plaid_category_detail === 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT') return true
+  if (row.categories) return nonPurchaseCategory(row) === 'Payment'
   const hay = `${row.merchant_name ?? ''} ${row.description ?? ''}`.toLowerCase()
-  return /epayment|e-payment|autopay|auto[\s-]?pay|online payment|bill pay/.test(hay)
+  return /epayment|e-payment|auto[\s-]?pay|online payment|bill pay|payment received|payment - thank you/.test(hay)
 }
 
 /** The card's annual-fee charge: never qualifying MSR spend. Detected by
@@ -202,7 +225,7 @@ export function isCardBillPayment(row: {
  *  card's annual_fee is known, an exact-amount match on any *fee*
  *  description also counts, so oddly-worded fee postings are still caught. */
 export function isAnnualFeeCharge(
-  row: {
+  row: Categorized & {
     amount: number | string
     merchant_name?: string | null
     description?: string | null
@@ -210,6 +233,8 @@ export function isAnnualFeeCharge(
   annualFee?: number | string | null,
 ): boolean {
   const hay = `${row.merchant_name ?? ''} ${row.description ?? ''}`.toLowerCase()
+  // A grocery or tax charge can have the same description or amount as a fee.
+  if (row.categories && !/^(fees & charges|annual fee|membership fee)$/i.test(row.categories.name.trim())) return false
   if (/annual[\s-]?fee|membership fee/.test(hay)) return true
   const fee = annualFee == null || annualFee === '' ? NaN : Number(annualFee)
   return (
@@ -228,7 +253,7 @@ export function isAnnualFeeCharge(
 export function netQualifyingSpend(
   rows: {
     amount: number | string
-    plaid_category_detail?: string | null
+    categories?: { name: string } | null
     merchant_name?: string | null
     description?: string | null
   }[],
@@ -236,7 +261,7 @@ export function netQualifyingSpend(
 ): number {
   let total = 0
   for (const r of rows) {
-    if (isAnnualFeeCharge(r, annualFee)) continue
+    if (nonPurchaseCategory(r) || isAnnualFeeCharge(r, annualFee)) continue
     const amt = Number(r.amount)
     if (amt > 0) total += amt
     else if (amt < 0 && !isCardBillPayment(r)) total += amt // amt < 0 → subtracts

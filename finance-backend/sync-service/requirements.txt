@@ -1,4 +1,4 @@
-plaid-python>=14.0.0
+plaid-python==38.0.0
 supabase>=2.16.0  # 2.16+ supports the new sb_secret_/sb_publishable_ Supabase API key format
 python-dotenv>=1.0.0
 fastapi>=0.110.0
@@ -7,3 +7,4 @@ cryptography>=42.0.0
 requests>=2.31.0  # Jev API + Brave Search (AI categorization)
 mangum>=0.17.0   # FastAPI → AWS Lambda adapter (Function URL container image)
 # uvicorn stays for LOCAL dev only (scripts/local-dev.sh); Lambda never uses it.
+pywebpush==2.5.0

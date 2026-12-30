@@ -12,6 +12,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { transferLabel, referenceFor, transferAccount } from '@/lib/transferRoute'
 import { CategoryBadge } from '@/components/finance/CategoryBadge'
 import { groupRegister, monthLabel, PENDING, rowDate } from './registerGroups'
 import { cn } from '@/lib/utils'
@@ -52,7 +53,9 @@ export function RegisterAmount({ amount, reimbursement }: { amount: number; reim
 
 function CategoryCell({ t }: { t: Transaction }) {
   if (isReimbursement(t)) return <span>Reimbursement{t.categories?.name ? ` · ${t.categories.name}` : ''}</span>
-  if (isTransfer(t)) return <span>Transfer</span>
+  if (isTransfer(t)) return <span title={t.transfer_peer ? 'Linked transfer' : 'One-sided transfer'}>
+                          {transferLabel(t)}{!t.transfer_peer && referenceFor(t)?.account && <span className="ml-1 text-xs text-muted-foreground">· Simplifi</span>}
+                        </span>
   if (hasSplits(t))
     return (
       <span className="flex flex-wrap items-center gap-1">
@@ -85,6 +88,8 @@ export function TransactionTable({
   sort = 'date-desc',
   onSortChange,
   renderTags,
+  renderActions,
+  localExclusions,
   attachmentCounts,
   grouped = true,
 }: {
@@ -101,6 +106,8 @@ export function TransactionTable({
   sort?: RegisterSort
   onSortChange?: (s: RegisterSort) => void
   renderTags?: (t: Transaction) => ReactNode
+  renderActions?: (t: Transaction) => ReactNode
+  localExclusions?: (t: Transaction) => string
   attachmentCounts?: Map<UUID, number>
   /** Pending + month headers (date sorts only). */
   grouped?: boolean
@@ -165,7 +172,7 @@ export function TransactionTable({
             {columns.tags && renderTags && <th className="w-60 py-3 pr-3 font-semibold">Tags</th>}
             {columns.exclusion && <th className="w-24 py-3 pr-3 font-semibold">Exclusion</th>}
             {sortHeader('Amount', 'amount-desc', 'amount-asc', 'w-32 border-l border-border pl-3 text-right [&>button]:ml-auto [&>button]:flex')}
-            <th className="w-10 py-3 pr-2 text-right">
+            <th className={cn('w-10 py-3 pr-2 text-right',renderActions&&'sticky right-0 bg-card')}>
               {onColumnsChange && (
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
@@ -249,7 +256,7 @@ export function TransactionTable({
                         </td>
                       )}
                       <td className="whitespace-nowrap py-4 pl-3 pr-3 text-foreground">{rowDate(t.effective_date)}</td>
-                      {columns.account && <td className="max-w-40 truncate py-4 pr-3 text-foreground">{account?.name ?? ''}</td>}
+                      {columns.account && <td className="max-w-40 truncate py-4 pr-3 text-foreground">{account ? transferAccount(account) : ''}</td>}
                       {columns.reviewed && onToggleReviewed && (
                         <td className="py-4 pr-3" onClick={(e) => e.stopPropagation()}>
                           <button
@@ -272,16 +279,11 @@ export function TransactionTable({
                               aria-label={`${t.user_flag.toLowerCase()} flag`}
                             />
                           )}
-                          <span className="truncate">{displayName(t)}</span>
+                          <span className="truncate" title={displayName(t)}>{displayName(t)}</span>
                           {attachmentCounts?.get(t.id) ? (
                             <Paperclip className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-label="Has attachments" />
                           ) : null}
                         </span>
-                        {t.original_description && t.original_description !== displayName(t) && (
-                          <span className="block truncate text-xs text-muted-foreground" title="Statement name">
-                            {t.original_description}
-                          </span>
-                        )}
                       </td>
                       {columns.category && (
                         <td className="max-w-48 truncate whitespace-nowrap py-4 pr-3 text-foreground">
@@ -294,11 +296,13 @@ export function TransactionTable({
                           {renderTags(t)}
                         </td>
                       )}
-                      {columns.exclusion && <td className="py-4 pr-3 text-muted-foreground">{exclusionLabel(t)}</td>}
+                      {columns.exclusion && <td className="py-4 pr-3 text-muted-foreground">{exclusionLabel(t) || localExclusions?.(t)}</td>}
                       <td className="whitespace-nowrap border-l border-border py-4 pl-3 pr-3 text-right">
                         <RegisterAmount amount={t.amount} reimbursement={isReimbursement(t)} />
                       </td>
-                      <td />
+                      <td className={cn(renderActions && 'sticky right-0 bg-card px-1')} onClick={e=>e.stopPropagation()}>
+                        {renderActions?.(t)}
+                      </td>
                     </tr>
                   )
                 })}

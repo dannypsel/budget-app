@@ -23,6 +23,7 @@ Run:  python notify.py
 import datetime
 import logging
 
+from card_status import closed_account_ids
 from logging_setup import setup_logging
 from supabase_client import get_supabase, now_iso
 
@@ -134,26 +135,15 @@ def _credit_rows(credits: list, cards: dict, today: datetime.date,
 
 
 def _bonus_remaining(supabase, bonus: dict, card: dict):
-    """Qualifying spend still needed: spend_required minus outflow on the
-    linked account within [spend_start_date or card opened_date, spend_by_date].
-    Positive amounts only (Plaid convention: money OUT); excluded-from-totals
-    rows don't count. None when the bonus can't be measured (no linked account
-    or no deadline)."""
-    account_id = (card or {}).get('account_id')
-    end = _to_date(bonus.get('spend_by_date'))
-    if not account_id or end is None:
+    from bonus_monitor import activity, cents, totals
+    if not card or not card.get('account_id'):
         return None
-    start = _to_date(bonus.get('spend_start_date')) or _to_date((card or {}).get('opened_date'))
-    q = supabase.table('transactions') \
-        .select('amount, date') \
-        .eq('account_id', account_id) \
-        .eq('exclude_from_totals', False) \
-        .gt('amount', 0) \
-        .lte('date', end.isoformat())
-    if start:
-        q = q.gte('date', start.isoformat())
-    outflow = sum(_to_float(t.get('amount')) for t in (q.execute().data or []))
-    return _to_float(bonus.get('spend_required')) - outflow
+    start = bonus.get('spend_start_date') or card.get('opened_date')
+    end = bonus.get('spend_by_date')
+    if not start or not end:
+        return None
+    spent, _, _ = totals(activity(supabase, card, start, end), card, start, end, end)
+    return (cents(bonus['spend_required']) - spent) / 100
 
 
 def _bonus_rows(supabase, bonuses: list, cards: dict, today: datetime.date,
@@ -245,6 +235,12 @@ def _notify_user(supabase, user_id: str, today: datetime.date) -> int:
         .eq('user_id', user_id).execute().data or []
     bonuses = supabase.table('churn_bonuses').select('*') \
         .eq('user_id', user_id).eq('status', 'in_progress').execute().data or []
+
+    closed = closed_account_ids(supabase, user_id)
+    retired = {key for key, card in cards.items() if card.get('account_id') in closed}
+    cards = {key: card for key, card in cards.items() if key not in retired}
+    credits = [c for c in credits if c.get('card_id') not in retired]
+    bonuses = [b for b in bonuses if b.get('card_id') not in retired]
 
     prefs = _profile_prefs(supabase, user_id)
     rows = []

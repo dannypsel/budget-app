@@ -305,3 +305,48 @@ def test_link_claim_falls_back_to_account_when_name_missing(monkeypatch, client)
                        json={"item_id": ITEM_UUID, "access_token": "jwt"})
     assert resp.status_code == 200
     assert resp.json()["institution"] == "account"
+
+
+def test_same_bank_waits_for_review(monkeypatch, client):
+    old = _make_item_named()
+    old.update(institution_id='ins_1', plaid_item_id='original', is_active=True)
+    db = FakeSupabase(tables={'plaid_items': [old]})
+    _wire_exchange(monkeypatch, db)
+    result = client.post('/link/exchange', json={
+        'public_token': 'public-test', 'access_token': 'mock',
+        'metadata': {'institution': {'institution_id': 'ins_1'}},
+    })
+    assert result.json()['status'] == 'compare'
+    fresh = db.one('plaid_items', plaid_item_id=PLAID_ITEM_ID)
+    assert fresh['link_review_pending'] and not fresh['is_active']
+    assert db.one('plaid_items', plaid_item_id='original')['is_active']
+
+
+def test_confirm_card_reuses_id_and_ignores_unknown_choices(monkeypatch, client):
+    from unittest.mock import MagicMock
+    import reconcile
+    old = _make_item_named()
+    old.update(institution_id='ins_1', plaid_item_id='old', is_active=True)
+    fresh = dict(old, id='incoming', plaid_item_id='fresh', link_review_pending=True,
+                 access_token='test', is_active=False)
+    card = dict(type='credit', subtype='credit card', mask='1000',
+                name='Renamed', official_name='Aspire')
+    db = FakeSupabase(tables={'plaid_items': [old, fresh], 'transactions': [],
+                             'accounts': [dict(card, user_id=USER, is_active=True,
+                                               id='original', plaid_item_id=old['id'])]})
+    db.rpc = MagicMock()
+    _wire_exchange(monkeypatch, db)
+    plaid = MagicMock()
+    plaid.accounts_get.return_value.to_dict.return_value = {
+        'item': {'institution_id': 'ins_1', 'item_id': 'fresh'},
+        'accounts': [dict(card, name='Aspire', account_id='provider')],
+    }
+    monkeypatch.setattr(api, 'get_plaid_for_item', lambda *args: plaid)
+    monkeypatch.setattr(reconcile, '_fetch_plaid_snapshot', lambda *args: {})
+    data = dict(item_id='incoming', access_token='test', choices={'provider': 'unknown'})
+    assert client.post('/link/compare', json=data).json()['status'] == 'review'
+    db.rpc.assert_not_called()
+    data['choices']['provider'] = 'original'
+    assert client.post('/link/compare', json=data).json()['item_id'] == 'incoming'
+    db.rpc.assert_called_once_with('finish_card_link', dict(
+        owner_id=USER, incoming='incoming', matches={'original': 'provider'}))

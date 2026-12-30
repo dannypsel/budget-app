@@ -123,8 +123,8 @@ export function ManageRulesDialog({
             {autoCategorize.isPending ? 'Categorizing…' : 'Auto-categorize uncategorized'}
           </button>
           <p className="text-xs text-muted-foreground">
-            Uses what you&rsquo;ve taught the app (per-merchant) plus your rules. Categorizing a
-            transaction teaches it automatically.
+            Applies rules, learned merchants and Plaid categories in order. AI checks remaining
+            transactions when enabled. Uncertain matches stay in Uncategorized.
           </p>
         </div>
 
@@ -135,12 +135,12 @@ export function ManageRulesDialog({
               pattern you always want handled a certain way.
             </p>
           )}
-          {rules.map((r) => {
+          {rules.filter(r => !r.import_status || r.import_status === 'active').map((r) => {
             const cat = r.category_id ? byId.get(r.category_id) : null
             return (
               <div key={r.id} className="flex items-center gap-2 rounded-lg p-1">
                 <span className="min-w-0 flex-1 truncate text-sm text-foreground">
-                  {describeRule(r, cat?.name ?? null)}
+                  {describeRule(r, cat?.name ?? r.import_record?.category ?? null)}
                 </span>
                 {cat && <CategoryIcon category={cat} size={20} />}
                 <button

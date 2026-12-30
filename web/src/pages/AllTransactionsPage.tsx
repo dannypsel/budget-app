@@ -12,6 +12,7 @@ import { createElement, useEffect, useMemo, useState, type ReactNode } from 'rea
 import { hierarchical } from '@/lib/categoryTree'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { LARGE_THRESHOLD, last30Days, matchesQueue, type ReviewQueue } from '@/lib/reviewQueues'
 import { fetchAttachmentCounts } from '@/data/txnExtras'
 import { toast } from 'sonner'
 import {
@@ -47,6 +48,10 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { ToolbarButton, ToolbarMenu, UnderlineTabs } from '@/components/simplifi/Toolbar'
+import { RegisterMenu } from '@/features/transactions/RegisterMenu'
+import { RuleAndRecurring } from '@/components/finance/TransactionDetails'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
+import { useReviewPrefs } from '@/lib/reviewPrefs'
 import { TransactionTable, type RegisterColumns, type RegisterSort } from '@/features/transactions/TransactionTable'
 import { allAccountsTotal } from '@/lib/accountTotals'
 import { TransactionSearchBox } from '@/features/transactions/TransactionSearchBox'
@@ -354,14 +359,18 @@ export default function AllTransactionsPage() {
   // Simplifi-style date-range presets alongside the month chips: a preset
   // switches the list to a range fetch (month chips + month sidebar hide,
   // exactly like search mode). 'month' = the chip-driven single-month view.
-  type RangePreset = 'month' | 'last-3' | 'last-6' | 'last-12' | 'all-time'
-  const [rangePreset, setRangePreset] = useState<RangePreset>('month')
+  type RangePreset = 'month' | 'last-30-days' | 'last-3' | 'last-6' | 'last-12' | 'all-time'
+  const [rangePreset, setRangePreset] = useState<RangePreset>(() =>
+    searchParams.get('range') === 'last-30-days' ? 'last-30-days' : 'month',
+  )
   const inRangeMode = rangePreset !== 'month'
   const rangeBounds = useMemo(() => {
     const now = new Date()
     const end = toISODate(now)
     const firstOf = (yy: number, mm: number) => toISODate(new Date(yy, mm, 1))
     switch (rangePreset) {
+      case 'last-30-days':
+        return last30Days(now)
       case 'last-3':
         return { start: firstOf(now.getFullYear(), now.getMonth() - 2), end }
       case 'last-6':
@@ -379,11 +388,11 @@ export default function AllTransactionsPage() {
   })
 
   // Simplifi quick filters + sort + bulk selection + column visibility.
-  type QuickFilter = 'none' | 'uncategorized' | 'unreviewed'
+  type QuickFilter = 'none' | ReviewQueue
   // Seedable via ?quick= so the Dashboard review widget can deep-link here.
   const [quickFilter, setQuickFilter] = useState<QuickFilter>(() => {
     const q = searchParams.get('quick')
-    return q === 'uncategorized' || q === 'unreviewed' ? q : 'none'
+    return q === 'uncategorized' || q === 'unreviewed' || q === 'large' ? q : 'none'
   })
   const [sortKey, setSortKey] = useState<RegisterSort>('date-desc')
   const [selectedIds, setSelectedIds] = useState<Set<UUID>>(new Set())
@@ -448,6 +457,8 @@ export default function AllTransactionsPage() {
     [accountsList],
   )
 
+  const [prefs, saveReview] = useReviewPrefs()
+  const [ruleTxn, setRuleTxn] = useState<Transaction | null>(null)
   const [selected, setSelected] = useState<Transaction | null>(null)
   const [bulkPrompt, setBulkPrompt] = useState<BulkPrompt | null>(null)
   const [reviewOpen, setReviewOpen] = useState(false)
@@ -465,13 +476,14 @@ export default function AllTransactionsPage() {
         toast.error('Could not reach the backend')
         return
       }
-      if (stats.status === 'disabled') toast('AI categorization is disabled')
+      if (stats.rules_applied || stats.ai_applied || stats.from_cache)
+        await qc.invalidateQueries({ queryKey: ['sb'] })
+      if (stats.status === 'disabled') toast(`AI off · ${stats.rules_applied} categorized · ${stats.needs_review} need review`)
       else if (stats.status === 'misconfigured')
         toast.error('AI provider misconfigured — check the backend API key')
       else {
-        await qc.invalidateQueries({ queryKey: ['sb'] })
         toast.success(
-          `Checked ${stats.checked}: ${stats.rules_applied} by rules, ` +
+          `Checked ${stats.checked}: ${stats.rules_applied} by rules, memory or Plaid, ` +
             `${stats.from_cache} cached, ${stats.ai_applied} by AI, ` +
             `${stats.needs_review} need review`,
         )
@@ -558,9 +570,7 @@ export default function AllTransactionsPage() {
       if (filterIds.size > 0 && !(t.category_id && filterIds.has(t.category_id))) return false
       if (needWantFilter && t.need_want !== needWantFilter) return false
       if (spendPatternFilter && t.spend_pattern !== spendPatternFilter) return false
-      if (quickFilter === 'uncategorized' && t.category_id != null) return false
-      if (quickFilter === 'unreviewed' && t.reviewed) return false
-      return true
+      return quickFilter === 'none' || matchesQueue(t, quickFilter)
     })
     switch (sortKey) {
       case 'date-asc':
@@ -635,6 +645,7 @@ export default function AllTransactionsPage() {
   const monthValue = (d: Date) => `m:${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
   const RANGE_LABELS: Record<RangePreset, string> = {
     month: formatMonthLabel(month),
+    'last-30-days': 'Last 30 days',
     'last-3': 'Last 3 months',
     'last-6': 'Last 6 months',
     'last-12': 'Last 12 months',
@@ -658,7 +669,13 @@ export default function AllTransactionsPage() {
     <div className="flex gap-6 pt-2 md:pt-4">
       <AccountsPanel />
       <div className="flex min-w-0 flex-1 flex-col gap-4">
-        <h1 className="text-2xl font-semibold text-foreground md:text-[1.75rem]">Transactions</h1>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h1 className="text-2xl font-semibold text-foreground md:text-[1.75rem]">Transactions</h1>
+          <div className="flex items-center gap-4 text-sm font-semibold text-primary">
+            <Link className="rounded-full bg-primary/10 px-4 py-3" to="/transactions/review">Review transactions</Link>
+            <Link className="hover:underline" to="/transactions/statements">Statements</Link>
+          </div>
+        </div>
 
         <Tabs value={tab} onValueChange={setTab}>
           <UnderlineTabs
@@ -692,6 +709,7 @@ export default function AllTransactionsPage() {
                   <ToolbarMenu icon={CalendarDays} label="Date" ariaLabel="Date range">
                     <DropdownMenuRadioGroup value={inRangeMode ? rangePreset : monthValue(month)} onValueChange={pickDate}>
                       <DropdownMenuLabel>Range</DropdownMenuLabel>
+                      <DropdownMenuRadioItem value="last-30-days">Last 30 days</DropdownMenuRadioItem>
                       <DropdownMenuRadioItem value="last-3">Last 3 months</DropdownMenuRadioItem>
                       <DropdownMenuRadioItem value="last-6">Last 6 months</DropdownMenuRadioItem>
                       <DropdownMenuRadioItem value="last-12">Last 12 months</DropdownMenuRadioItem>
@@ -836,6 +854,14 @@ export default function AllTransactionsPage() {
                 >
                   Unreviewed
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setQuickFilter((cur) => (cur === 'large' ? 'none' : 'large'))}
+                  aria-pressed={quickFilter === 'large'}
+                  className={quickChip(quickFilter === 'large')}
+                >
+                  ${LARGE_THRESHOLD.toLocaleString()}+
+                </button>
                 {uncategorized.length > 0 && (
                   <button type="button" onClick={() => setReviewOpen(true)} className="ml-auto text-sm font-medium text-primary hover:underline">
                     {uncategorized.length} to categorize · Review
@@ -935,6 +961,14 @@ export default function AllTransactionsPage() {
                     sort={sortKey}
                     onSortChange={setSortKey}
                     renderTags={(t) => <TransactionTagControls txn={t} className="" />}
+                    renderActions={(t) => (
+                      <RegisterMenu txn={t} prefs={prefs} save={saveReview}
+                        edit={() => setSelected(t)} rule={() => setRuleTxn(t)} />
+                    )}
+                    localExclusions={(t) => [
+                      (prefs.transactionPlan?.includes(t.id) || prefs.plan.includes(t.account_id)) && 'Plan',
+                      (prefs.transactionReports?.includes(t.id) || prefs.reports.includes(t.account_id)) && 'Reports',
+                    ].filter(Boolean).join(' · ')}
                     attachmentCounts={attachmentCounts}
                     grouped={sortKey === 'date-desc' || sortKey === 'date-asc'}
                   />
@@ -968,7 +1002,17 @@ export default function AllTransactionsPage() {
 
       <CreateTransactionDialog open={createOpen} onOpenChange={setCreateOpen} accounts={accountsList} categories={categories} />
 
+      {ruleTxn && (
+        <Dialog open onOpenChange={(open) => { if (!open) setRuleTxn(null) }}>
+          <DialogContent>
+            <DialogTitle>Create a rule from this transaction</DialogTitle>
+            <DialogDescription>Review the payee and category before saving this rule.</DialogDescription>
+            <RuleAndRecurring txn={ruleTxn} onRuleClose={() => setRuleTxn(null)} />
+          </DialogContent>
+        </Dialog>
+      )}
       <CategoryPickerDialog
+        onOtherSide={setSelected}
         txn={selected}
         open={selected != null}
         onOpenChange={(o) => !o && setSelected(null)}

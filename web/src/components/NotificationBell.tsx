@@ -1,7 +1,10 @@
+import { useRefundPreview, setRefundPreview } from '@/lib/refundPreview'
 // Notification bell for the TopAppBar — unread-count badge + dropdown inbox.
 // Lists notifications newest-first with title/body/relative time, per-item
 // "Mark read" and a "Mark all read" action. Existing design tokens only.
 
+import { useThresholdAlerts } from '@/lib/thresholdAlerts'
+import { Link } from 'react-router-dom'
 import { Bell } from 'lucide-react'
 import {
   DropdownMenu,
@@ -20,7 +23,10 @@ import { cn } from '@/lib/utils'
 
 export default function NotificationBell() {
   const { data: notifications = [], isError } = useNotifications()
-  const unread = useUnreadNotificationCount()
+  const local = useThresholdAlerts()
+  const backendUnread = useUnreadNotificationCount()
+  const preview = useRefundPreview()
+  const unread = backendUnread + local.unread.length + (preview && !preview.read ? 1 : 0)
   const markRead = useMarkNotificationRead()
   const markAll = useMarkAllNotificationsRead()
 
@@ -48,20 +54,51 @@ export default function NotificationBell() {
             size="sm"
             className="h-7 px-2 text-xs"
             disabled={unread === 0 || markAll.isPending}
-            onClick={() => void markAll.mutateAsync()}
+            onClick={() => {
+              if (preview) setRefundPreview(preview.body, true)
+              if (local.unread.length) local.mark()
+              if (backendUnread) markAll.mutate()
+            }}
           >
             {markAll.isPending ? 'Marking…' : 'Mark all read'}
           </Button>
         </div>
         <div className="max-h-[50vh] overflow-y-auto">
+          {preview && (
+            <div className="px-4 py-3 border-b text-sm">
+              <b>Preview · Signup bonus at risk</b>
+              <p>{preview.body}</p>
+              {!preview.read && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setRefundPreview(preview.body, true)}
+                >
+                  Mark read
+                </Button>
+              )}
+            </div>
+          )}
+          {local.warnings.map((w) => (
+            <div key={w.id} className="px-4 py-3 border-b text-sm">
+              <p>{w.label}</p>
+              {local.unread.includes(w.id) && (
+                <Button size="sm" variant="ghost" onClick={() => local.mark(w.id)}>
+                  Mark read
+                </Button>
+              )}
+            </div>
+          ))}
           {isError ? (
             <p className="px-4 py-6 text-center text-sm text-muted-foreground">
               Notifications aren't available right now.
             </p>
           ) : notifications.length === 0 ? (
-            <p className="px-4 py-6 text-center text-sm text-muted-foreground">
-              You're all caught up — no notifications.
-            </p>
+            local.warnings.length || preview ? null : (
+              <p className="px-4 py-6 text-center text-sm text-muted-foreground">
+                You're all caught up — no notifications.
+              </p>
+            )
           ) : (
             <ul className="divide-y divide-border/60">
               {notifications.map((n) => (
@@ -79,6 +116,11 @@ export default function NotificationBell() {
                     <div className="min-w-0 flex-1">
                       <p className="text-sm font-medium leading-5 text-foreground">{n.title}</p>
                       <p className="mt-0.5 text-xs leading-4 text-muted-foreground">{n.body}</p>
+                      {n.type === 'bonus_refund' && (
+                        <Link className="text-primary text-xs" to="/churning">
+                          Review bonus →
+                        </Link>
+                      )}
                       <div className="mt-1 flex items-center justify-between gap-2">
                         <span className="text-xs text-muted-foreground">
                           {formatRelativeTime(n.created_at)}
@@ -102,6 +144,12 @@ export default function NotificationBell() {
             </ul>
           )}
         </div>
+        <Link
+          className="block border-t p-3 text-primary text-sm"
+          to="/settings?section=notifications"
+        >
+          Notification settings
+        </Link>
       </DropdownMenuContent>
     </DropdownMenu>
   )

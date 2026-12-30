@@ -278,7 +278,7 @@ describe('parseKeywordList', () => {
 describe('netQualifyingSpend', () => {
   const row = (over: Record<string, unknown> = {}) => ({
     amount: 100,
-    plaid_category_detail: null,
+    categories: null,
     merchant_name: 'WHOLE FOODS',
     description: 'WHOLE FOODS',
     ...over,
@@ -296,20 +296,20 @@ describe('netQualifyingSpend', () => {
       ]),
     ).toBe(350)
   })
-  it('ignores bill payments identified by Plaid detail', () => {
+  it('ignores bill payments identified by PocketLens category', () => {
     expect(
       netQualifyingSpend([
         row({ amount: 500 }),
         row({
           amount: -500,
-          plaid_category_detail: 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT',
+          categories: {name:'Credit Card Payment'},
           merchant_name: 'AMEX EPAYMENT',
           description: 'ACH PMT',
         }),
       ]),
     ).toBe(500)
   })
-  it('ignores bill payments by name fallback when detail is missing', () => {
+  it('ignores bill payments by name fallback when uncategorized', () => {
     expect(
       netQualifyingSpend([
         row({ amount: 500 }),
@@ -381,20 +381,20 @@ describe('isAnnualFeeCharge', () => {
 })
 
 describe('isCardBillPayment', () => {
-  it('flags Plaid credit-card-payment detail', () => {
+  it('recognizes the PocketLens credit card payment category', () => {
     expect(
-      isCardBillPayment({ plaid_category_detail: 'LOAN_PAYMENTS_CREDIT_CARD_PAYMENT' }),
+      isCardBillPayment({ categories: {name:'Credit Card Payment'} }),
     ).toBe(true)
   })
   it('does not flag other details', () => {
     expect(
       isCardBillPayment({
-        plaid_category_detail: 'TRAVEL_AIRLINES',
+        categories: {name:'Airfare'},
         description: 'Delta Air Lines Reimbursement',
       }),
     ).toBe(false)
   })
-  it('sniffs autopay phrasing when detail is null', () => {
+  it('sniffs autopay phrasing when uncategorized', () => {
     expect(isCardBillPayment({ description: 'Online Payment Thank You' })).toBe(true)
     expect(isCardBillPayment({ description: 'AMEX Dining Credit Reimbursement' })).toBe(false)
   })

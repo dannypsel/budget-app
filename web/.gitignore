@@ -31,3 +31,6 @@ blob-report
 *.sln
 *.sw?
 .vite
+
+# Personal theme artwork
+/src/appearance/personal/

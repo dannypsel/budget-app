@@ -602,3 +602,82 @@ def test_jev_questions_carry_their_own_choices(monkeypatch):
     JevProvider(api_key="k").classify_batch([("out", "s", out_cats), ("in", "s", in_cats)])
     assert set(sent["questions"]["txn_out"]["criteria"]) == {"cat-groceries"}
     assert set(sent["questions"]["txn_in"]["criteria"]) == {"cat-groceries", "cat-income"}
+
+
+def test_ai_off_still_runs_all_three_local_stages(monkeypatch, sb_ctx):
+    rows = [_txn(str(i), name, plaid_category_detail='FOOD_AND_DRINK_GROCERIES')
+            for i, name in enumerate(['Corner Market', 'Cafe', 'Store'])]
+    rows.append(_txn('3', 'Mystery', amount=-7))
+    sb = sb_ctx(_sb(
+        transactions=rows,
+        profiles=[{'id': USER, 'ai_enabled': False}],
+        category_rules=[{'user_id': USER, 'keyword': 'market', 'category_id': 'cat-fun'}],
+        merchant_categories=[{'user_id': USER, 'merchant_key': m, 'category_id': 'cat-gas'}
+                             for m in ('corner market', 'cafe')],
+    ))
+    monkeypatch.setattr('ai_categorize.pipeline.get_provider', lambda _: pytest.fail('AI off'))
+    stats = run_ai_categorization(sb, USER)
+    assert stats['rules_applied'] == 3 and stats['needs_review'] == 1
+    assert [r['category_id'] for r in sb.tables['transactions']] == ['cat-fun', 'cat-gas', 'cat-groceries', None]
+
+
+def test_old_cache_below_new_threshold_requires_review(monkeypatch, sb_ctx):
+    sb = sb_ctx(_sb(
+        profiles=[{'id': USER, 'ai_confidence_threshold': .95}],
+        transactions=[_txn('t1', 'Shop')],
+        ai_category_cache=[{'user_id': USER, 'merchant_key': 'shop', 'category_id': 'cat-gas',
+                            'confidence': .9, 'source': 'jev'}],
+    ))
+    monkeypatch.setenv('JEV_API_KEY', 'fake')
+    monkeypatch.setattr('ai_categorize.pipeline.lookup_merchant', lambda *a, **k: None)
+    monkeypatch.setattr('ai_categorize.providers.requests.post',
+                        lambda *a, **k: _Resp(_jev_answers({'t1': .85}, {'t1': 'cat-fun'})))
+    stats = run_ai_categorization(sb, USER)
+    assert stats['from_cache'] == 0 and stats['needs_review'] == 1
+    assert sb.tables['transactions'][0]['category_id'] is None
+
+
+def test_human_correction_while_ai_runs_wins_and_is_not_cached(monkeypatch, sb_ctx):
+    sb = sb_ctx(_sb(transactions=[_txn('t1', 'Shop')]))
+    monkeypatch.setenv('JEV_API_KEY', 'fake')
+
+    def respond(*args, **kwargs):
+        sb.tables['transactions'][0]['category_id'] = 'cat-gas'
+        return _Resp(_jev_answers({'t1': .99}, {'t1': 'cat-fun'}))
+
+    monkeypatch.setattr('ai_categorize.providers.requests.post', respond)
+    stats = run_ai_categorization(sb, USER)
+    assert stats['ai_applied'] == 0 and stats['errors'] == 0
+    assert sb.tables['transactions'][0]['category_id'] == 'cat-gas'
+    assert not sb.tables['ai_category_cache']
+
+
+def test_excluded_rows_never_reach_classifier(monkeypatch, sb_ctx):
+    rows = [_txn(str(i), 'Shop', **patch) for i, patch in enumerate([
+        dict(hidden=True), dict(exclude_from_totals=True), dict(transfer_group_id='x'),
+        dict(plaid_category='TRANSFER_IN'), dict(transaction_splits=[{'id': 's'}]),
+        dict(pending=True), dict(category_id='cat-gas')])]
+    sb = sb_ctx(_sb(transactions=rows))
+    monkeypatch.setattr('ai_categorize.pipeline.get_provider', lambda _: pytest.fail('excluded'))
+    assert run_ai_categorization(sb, USER)['checked'] == 0
+
+
+def test_excluded_page_does_not_consume_categorization_budget(monkeypatch, sb_ctx):
+    monkeypatch.setattr('ai_categorize.pipeline.AI_MAX_TXNS_PER_RUN', 1)
+    sb = sb_ctx(_sb(transactions=[
+        _txn('1', 'Transfer', plaid_category='TRANSFER_OUT'),
+        _txn('2', 'Store', plaid_category_detail='FOOD_AND_DRINK_GROCERIES'),
+    ]))
+    stats = run_ai_categorization(sb, USER)
+    assert stats['checked'] == stats['rules_applied'] == 1
+    assert sb.tables['transactions'][1]['category_id'] == 'cat-groceries'
+
+
+def test_paginated_merchant_history_beats_plaid(sb_ctx):
+    memory = [{'user_id': USER, 'merchant_key': str(i), 'category_id': 'cat-gas'}
+              for i in range(1001)]
+    sb = sb_ctx(_sb(merchant_categories=memory, transactions=[
+        _txn('1', '1000', plaid_category_detail='FOOD_AND_DRINK_GROCERIES')
+    ]))
+    run_ai_categorization(sb, USER)
+    assert sb.tables['transactions'][0]['category_id'] == 'cat-gas'

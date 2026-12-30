@@ -5,12 +5,14 @@
 
 import { useMemo, type ReactNode } from 'react'
 import { ArrowLeftRight, CheckCircle2, Circle, EyeOff, Flag, Paperclip, Split, Undo2, type LucideIcon } from 'lucide-react'
+import { transferLabel, referenceFor, transferAccount } from '@/lib/transferRoute'
 import { CategoryBadge } from '@/components/finance/CategoryBadge'
 import { Amount } from '@/components/finance/Amount'
 import { iconForSymbol } from '@/lib/iconMap'
 import { categoryTint } from '@/lib/categoryColors'
 import { cn } from '@/lib/utils'
-import { dayKey, formatDayHeader } from '@/lib/dates'
+import { groupByDay, PENDING as PENDING_GROUP } from './registerGroups'
+import { formatDayHeader } from '@/lib/dates'
 import {
   displayName,
   hasSplits,
@@ -22,22 +24,6 @@ import {
   type Transaction,
   type UUID,
 } from '@/types/domain'
-
-/** Group key for pending rows — pinned above every day, like Simplifi's
- *  "9999-99:Pending" register group. */
-const PENDING_GROUP = '__pending__'
-
-export function groupByDay(txns: Transaction[]): [string, Transaction[]][] {
-  const groups = new Map<string, Transaction[]>()
-  if (txns.some((t) => t.pending)) groups.set(PENDING_GROUP, [])
-  for (const t of txns) {
-    const k = t.pending ? PENDING_GROUP : dayKey(t.effective_date)
-    if (!groups.has(k)) groups.set(k, [])
-    groups.get(k)!.push(t)
-  }
-  // txns arrive newest-first; Map preserves insertion order.
-  return [...groups.entries()]
-}
 
 function rowIcon(t: Transaction): LucideIcon {
   if (isReimbursement(t)) return Undo2
@@ -99,7 +85,7 @@ export function TransactionList({
               const income = t.amount < 0 && !isReimbursement(t)
               const Icon = rowIcon(t)
               const account = accounts?.get(t.account_id)
-              const accountLabel = account ? account.name : null
+              const accountLabel = account ? transferAccount(account) : null
               // Color-code the icon well with the category's own stored hue when the row
               // shows its category icon. Special rows (transfer/reimbursement/hidden/split)
               // keep their neutral/income treatment since their glyph isn't category-derived.
@@ -153,16 +139,11 @@ export function TransactionList({
                           aria-label={`${t.user_flag.toLowerCase()} flag`}
                         />
                       )}
-                      <span className="truncate">{displayName(t)}</span>
+                      <span className="truncate" title={displayName(t)}>{displayName(t)}</span>
                       {attachmentCounts?.get(t.id) ? (
                         <Paperclip className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-label="Has attachments" />
                       ) : null}
                     </p>
-                    {t.original_description && t.original_description !== displayName(t) && (
-                      <p className="truncate text-xs text-muted-foreground/70" title="Statement name">
-                        {t.original_description}
-                      </p>
-                    )}
                     <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground">
                       {isReimbursement(t) ? (
                         <span>
@@ -170,7 +151,9 @@ export function TransactionList({
                           {t.categories?.name ? ` · ${t.categories.name}` : ''}
                         </span>
                       ) : isTransfer(t) ? (
-                        <span>Transfer</span>
+                        <span title={t.transfer_peer ? 'Linked transfer' : 'One-sided transfer'}>
+                          {transferLabel(t)}{!t.transfer_peer && referenceFor(t)?.account && <span className="ml-1 text-xs text-muted-foreground">· Simplifi</span>}
+                        </span>
                       ) : t.hidden ? (
                         <span>Hidden</span>
                       ) : hasSplits(t) ? (

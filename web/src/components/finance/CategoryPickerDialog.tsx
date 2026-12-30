@@ -14,6 +14,7 @@ import { TAG_PALETTE } from '@/lib/tagColors'
 import { displayName, excludedFromReports, isForeignCurrency, isReimbursement, isTransfer, merchantLocation, type Transaction, type UUID } from '@/types/domain'
 import { formatAmount, formatCurrency } from '@/lib/money'
 import { formatShortDate } from '@/lib/dates'
+import { referenceFor, transferAccount, transferLabel } from '@/lib/transferRoute'
 import { summarizeTransferGroup } from '@/data/transfers'
 import { TransactionDetails } from './TransactionDetails'
 import { categoryForest, flattenForest } from '@/lib/categoryTree'
@@ -24,6 +25,7 @@ export function CategoryPickerDialog({
   onOpenChange,
   onPick,
   onToggleHidden,
+  onOtherSide,
 }: {
   txn: Transaction | null
   open: boolean
@@ -31,6 +33,7 @@ export function CategoryPickerDialog({
   onPick: (categoryId: UUID | null) => void
   /** Called after the Hidden tile fires (hosts advance queues etc.). */
   onToggleHidden?: () => void
+  onOtherSide?: (other: Transaction) => void
 }) {
   const { data: categories = [] } = useCategories()
   const setHidden = useSetHidden()
@@ -46,6 +49,9 @@ export function CategoryPickerDialog({
 
   // When the txn is already a transfer, fetch its group legs so we can render the route.
   const { data: groupLegs } = useTransferGroupLegs(txn && isTransfer(txn) ? txn.transfer_group_id : null)
+  const peer = txn && groupLegs?.length === 2 && txn.transfer_peer
+    ? groupLegs.find(other => other.id === txn.transfer_peer?.id) : null
+  const reference = txn ? referenceFor(txn) : undefined
   const { data: accountsData } = useAccountsWithBalance()
   const accountsById = useMemo(
     () => new Map((accountsData ?? []).map((a) => [a.id, a])),
@@ -123,17 +129,17 @@ export function CategoryPickerDialog({
       <DialogContent className="max-h-[90vh] max-w-md overflow-y-auto">
 
         {txn && isTransfer(txn) ? (
-          // ── Transfer view — transfers don't have categories ──
+          // Transfer detail and optional opposite leg.
           <>
             <DialogHeader>
-              <DialogTitle>Transfer</DialogTitle>
+              <DialogTitle>{transferLabel(txn)}</DialogTitle>
             </DialogHeader>
 
             {/* Transaction identity */}
             <div className="rounded-lg bg-surface-container-low px-3 py-2 text-sm">
               <p className="break-words font-medium text-foreground">{displayName(txn)}</p>
               <p className="mt-0.5 text-muted-foreground">
-                {formatShortDate(txn.effective_date)} · {formatAmount(txn.amount)}
+                {transferAccount(accountsById.get(txn.account_id))} · {formatShortDate(txn.effective_date)} · {formatAmount(txn.amount)}
               </p>
             </div>
 
@@ -153,6 +159,20 @@ export function CategoryPickerDialog({
                   </span>
                 </p>
                 <p className="mt-1 text-xs text-muted-foreground">Excluded from spending plan and reports</p>
+                {peer && onOtherSide ? (
+                  <button type="button" className="mt-3 font-medium text-primary underline"
+                    onClick={() => onOtherSide({...peer,transfer_peer:{
+                      id:txn.id, account:transferAccount(accountsById.get(txn.account_id)),day:txn.effective_date
+                    }})}>
+                    Go to other side · {formatShortDate(peer.effective_date)}
+                  </button>
+                ) : groupLegs?.length === 1 && (
+                  <p className="mt-3 text-sm text-muted-foreground">
+                    {reference?.account ? 'Simplifi shows ' + reference.account +
+                      (reference.peer_day ? ' on ' + formatShortDate(reference.peer_day) : '') + '. ' : ''}
+                    No matching transaction in PocketLens yet.
+                  </p>
+                )}
               </div>
             ) : (
               <p className="px-1 text-sm text-muted-foreground">Loading transfer details…</p>

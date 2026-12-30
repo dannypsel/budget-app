@@ -1,3 +1,4 @@
+import { dayKey } from '@/lib/dates'
 // Register grouping for TransactionTable: pinned Pending, then calendar months.
 
 import type { Transaction } from '@/types/domain'
@@ -29,3 +30,15 @@ export function groupRegister(txns: Transaction[]): [string, Transaction[]][] {
   return [...groups.entries()]
 }
 
+
+export function groupByDay(txns: Transaction[]): [string, Transaction[]][] {
+  const groups = new Map<string, Transaction[]>()
+  if (txns.some((t) => t.pending)) groups.set(PENDING, [])
+  for (const t of txns) {
+    const k = t.pending ? PENDING : dayKey(t.effective_date)
+    if (!groups.has(k)) groups.set(k, [])
+    groups.get(k)!.push(t)
+  }
+  // txns arrive newest-first; Map preserves insertion order.
+  return [...groups.entries()]
+}

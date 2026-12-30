@@ -98,7 +98,7 @@ def test_missing_txn_on_unmapped_account_skipped():
 
     drift = reconcile.reconcile_item(plaid, db, _item(db), CTX, USER)
 
-    assert drift == {"missing": 0, "mismatched": 0, "stale": 0}
+    assert drift == {"missing": 0, "mismatched": 0, "stale": 0, "issue": "unknown_account"}
     assert db.one("transactions", plaid_transaction_id="t-new") is None
 
 
@@ -228,7 +228,7 @@ def test_mass_stale_over_cap_refuses_delete():
 
     drift = reconcile.reconcile_item(plaid, db, _item(db), CTX, USER)
 
-    assert drift["stale"] == 0
+    assert drift["stale"] == 0 and drift["issue"] == "large_difference"
     assert len(db.rows("transactions")) == 30
 
 
@@ -368,3 +368,71 @@ def test_run_reconcile_skips_demo_and_finalizes_only_drifted(monkeypatch):
     assert totals == {"missing": 1, "mismatched": 0, "stale": 0}
     assert plaid.sync_count == 1, "demo item must never hit Plaid"
     assert finalized == [(USER, True)], "drifted user gets a full-history rescan"
+
+
+def test_statement_text_alone_does_not_rewrite_legacy_history():
+    want = {'original_description': 'statement', 'amount': 10}
+    assert not reconcile._differs({'amount': 10}, want)
+    assert reconcile._differs({'amount': 12}, want)
+    assert reconcile._differs({'amount': 10, 'original_description': 'old'}, want)
+
+
+def test_posted_across_pages_preserves_edits_and_split_on_retry():
+    import sync
+    db = _db([_db_row("hold", id="local", pending=True, reviewed=True, category_id="custom", notes="tip")])
+    db.table("accounts").update({"type": "credit"}).eq("id", "acct-check").execute()
+    db.table("transaction_splits").insert({"id": "leg", "transaction_id": "local", "amount": 10}).execute()
+    txn = dict(_plaid_txn("posted", amount=12), pending_transaction_id="hold")
+    for _ in range(2):
+        plaid = FakePlaid(accounts=[], pages=[
+            dict(added=[], modified=[], removed=[{"transaction_id": "hold"}], next_cursor="a", has_more=True),
+            dict(added=[txn], modified=[], removed=[], next_cursor="b", has_more=False)])
+        sync.sync_item(plaid, db, _item(db), CTX, sync._new_stats(), USER, refresh_balances=False)
+    row, = db.rows("transactions")
+    assert row["id"] == "local" and row["plaid_transaction_id"] == "posted"
+    assert row["amount"] == 12 and row["reviewed"] and row["notes"] == "tip"
+    assert row["category_id"] == "custom" and db.rows("transaction_splits")
+    assert row["user_flag"] == "YELLOW"
+
+
+def test_reconcile_unique_fallback_and_ambiguous_review():
+    for count in (1, 2):
+        db = _db([_db_row(str(i), id=str(i), pending=True, notes="saved") for i in range(count)])
+        reconcile.reconcile_item(_plaid(_plaid_txn("posted")), db, _item(db), CTX, USER)
+        row = db.one("transactions", plaid_transaction_id="posted")
+        if count == 1:
+            assert row["notes"] == "saved" and not row["pending"]
+        else:
+            assert row["user_flag"] == "YELLOW" and not row.get("notes")
+            assert sum(bool(t.get("hidden")) for t in db.rows("transactions")) == 2
+
+
+def test_reference_cannot_move_edits_between_accounts():
+    import sync
+    db = _db([_db_row("hold", pending=True, notes="private")])
+    posted = dict(_plaid_txn("new", acct="second"), pending_transaction_id="hold")
+    result = sync.promote_postings(db, {"second": "acct-other"}, {"new": posted},
+                                   {"hold"}, {"hold": db.rows("transactions")[0]})
+    assert not result[0]
+    assert db.rows("transactions")[0]["plaid_transaction_id"] == "hold"
+
+
+def test_fallback_rejects_different_sign_date_and_merchant():
+    import sync
+    old = _db_row("hold", pending=True)
+    for overrides in ({"amount": -10}, {"date": "2026-06-14"}, {"merchant": "Another"}):
+        assert not sync._posting_candidate(old, _plaid_txn("new", **overrides))
+
+
+def test_guard_reports_incomplete_then_clears(monkeypatch, caplog):
+    db = _db([_db_row("t-1")])
+    db.table("plaid_items").update({"is_active": True}).eq("id", "item-1").execute()
+    monkeypatch.setattr(reconcile, "get_supabase", lambda: db)
+    monkeypatch.setattr(reconcile, "load_guess_context", lambda uid: CTX)
+    for snapshot, issue in [(_plaid(), 'empty_snapshot'),
+                            (_plaid(_plaid_txn("t-1")), None)]:
+        monkeypatch.setattr(reconcile, "get_plaid_for_item", lambda s, i: snapshot)
+        result = reconcile.run_reconcile()
+        assert result.get('incomplete', 0) == int(bool(issue))
+        assert _item(db).get('reconciliation_issue') == issue
+        assert db.one('transactions', plaid_transaction_id='t-1')

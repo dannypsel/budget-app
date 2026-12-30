@@ -1,5 +1,10 @@
+import { render, screen, fireEvent } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import CsvImportDialog from './CsvImportDialog'
+import type { Account } from '@/types/domain'
+
 import { describe, expect, it } from 'vitest'
-import { guessColumn, parseAmountLoose, parseDateLoose } from './CsvImportDialog'
+import { guessColumn, parseAmountLoose, parseDateLoose } from '@/lib/csvImport'
 
 describe('parseDateLoose', () => {
   it('passes through ISO dates', () => {
@@ -43,4 +48,36 @@ describe('guessColumn', () => {
   it('returns empty string when nothing matches', () => {
     expect(guessColumn(headers, ['zzz'])).toBe('')
   })
+})
+
+it('parses Simplifi dates and rejects impossible dates', () => {
+  expect(parseDateLoose('Oct 18, 2024')).toBe('2024-10-18')
+  expect(parseDateLoose('Feb 29, 2025')).toBeNull()
+})
+
+it('isolates source accounts and date ranges before import', async () => {
+  render(<QueryClientProvider client={new QueryClient()}>
+    <CsvImportDialog open onOpenChange={() => {}} accounts={[
+      { id: 'account', name: 'Gold', is_active: true } as Account,
+    ]} />
+  </QueryClientProvider>)
+  const text = async () => [
+    'Date,Account,Reviewed,Payee,Category,Amount',
+    '"Oct 18, 2024",Gold,Yes,Old merchant,Shopping,-5',
+    '"Feb 28, 2026",Gold,Yes,New merchant,Shopping,-5',
+    '"Feb 28, 2026",Gold II,Yes,Other card,Shopping,-5',
+  ].join('\n')
+  fireEvent.change(screen.getByLabelText('CSV file'), { target: { files: [{ name: 'test.csv', text }] } })
+  const source = await screen.findByLabelText('Source account in file')
+  expect(screen.queryByText(/Old merchant/)).toBeNull()
+  fireEvent.change(source, { target: { value: 'Gold' } })
+  expect(screen.getByText(/Old merchant/)).toBeVisible()
+  expect(screen.queryByText(/Other card/)).toBeNull()
+  fireEvent.change(screen.getByLabelText('From'), { target: { value: '2026-01-01' } })
+  expect(screen.queryByText(/Old merchant/)).toBeNull()
+  expect(screen.getByText(/New merchant/)).toBeVisible()
+  fireEvent.change(source, { target: { value: 'Gold II' } })
+  expect(screen.queryByText(/New merchant/)).toBeNull()
+  expect(screen.getByText(/Other card/)).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Import 1 row' })).toBeDisabled()
 })

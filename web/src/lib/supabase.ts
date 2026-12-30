@@ -14,7 +14,12 @@ if (!url || !publishableKey) {
 }
 
 export const supabase = createClient(url, publishableKey, {
+  global: {
+    fetch: (request, init) => fetch(request, { ...init, cache: 'no-store' }),
+  },
   auth: {
+    // Keep the sign-in through redirects and reloads, scoped to this tab.
+    storage: window.sessionStorage,
     persistSession: true,
     autoRefreshToken: true,
     // Parse the token from password-recovery / email-confirmation links so the client

@@ -1,3 +1,4 @@
+import { useDocuments } from '@/lib/documents'
 // Retirement — a client-side what-if projection (ProjectionLab-inspired, no tax
 // modeling beyond the Traditional gross-up). Stacked annual bars per account
 // bucket; click a year to drill into per-account detail. Named scenarios save
@@ -72,13 +73,12 @@ const TAX_TREATMENTS: Array<{ value: RetirementTaxTreatment; label: string }> = 
   { value: 'roth', label: 'Roth (tax-free)' },
 ]
 
-const DRAFT_KEY = 'pocketlens.retirementDraft'
+const DRAFT_KEY = 'retirement'
 
 /** The unsaved working model survives reloads (named scenarios live in Supabase). */
-function loadDraft(): RetirementInputs {
+function loadDraft(raw: string | null): RetirementInputs {
   const base = defaultRetirementInputs()
   try {
-    const raw = localStorage.getItem(DRAFT_KEY)
     return raw ? { ...base, ...(JSON.parse(raw) as Partial<RetirementInputs>) } : base
   } catch {
     return base
@@ -86,14 +86,11 @@ function loadDraft(): RetirementInputs {
 }
 
 export default function RetirementPage() {
-  const [inputs, setInputs] = useState<RetirementInputs>(loadDraft)
+  const docs = useDocuments()
+  const [inputs, setInputs] = useState<RetirementInputs>(()=>loadDraft(docs.getItem(DRAFT_KEY)))
   useEffect(() => {
-    try {
-      localStorage.setItem(DRAFT_KEY, JSON.stringify(inputs))
-    } catch {
-      // Storage blocked — the draft just won't persist.
-    }
-  }, [inputs])
+    if (docs.getItem(DRAFT_KEY) !== null || JSON.stringify(inputs) !== JSON.stringify(defaultRetirementInputs())) docs.setItem(DRAFT_KEY, JSON.stringify(inputs))
+  }, [docs, inputs])
   const [selectedYear, setSelectedYear] = useState<number | null>(null)
   const [todayDollars, setTodayDollars] = useState(false)
   const [scenarioName, setScenarioName] = useState('')

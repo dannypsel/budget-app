@@ -1,5 +1,6 @@
 // Mirrors PocketLens/Services/AccountService.swift.
 
+import { fetchAllPages } from './transactions'
 import { supabase } from '@/lib/supabase'
 import { warmFetch } from '@/data/backend'
 
@@ -20,8 +21,8 @@ export async function fetchAccounts(
 /** Accounts with most-recent balance per account. With `include-pending`
  *  (Simplifi's default) the bank balance is moved by the account's pending
  *  transactions; `bankBalance` / `pendingTotal` keep both parts. */
-export async function fetchAccountsWithLatestBalance(mode: BalanceMode = 'include-pending'): Promise<Account[]> {
-  const accounts = await fetchAccounts()
+export async function fetchAccountsWithLatestBalance(mode: BalanceMode = 'include-pending', alreadyIncluded: readonly string[] = [], includeInactive = false): Promise<Account[]> {
+  const accounts = await fetchAccounts({ includeInactive })
   // latest_balances = newest non-null-balance row per account, so no full-history scan.
   const [{ data, error }, pending] = await Promise.all([
     supabase.from('latest_balances').select('account_id, current_balance'),
@@ -33,23 +34,47 @@ export async function fetchAccountsWithLatestBalance(mode: BalanceMode = 'includ
   const balanceByAccount = new Map(rows.map((r) => [r.account_id, r.current_balance]))
   for (const a of accounts) {
     const bank = balanceByAccount.get(a.id)
-    const p = pending.get(a.id) ?? 0
+    const p = pending.get(a.id)?.total ?? 0
+    a.pendingCount = pending.get(a.id)?.count ?? 0
     a.bankBalance = bank ?? null
     a.pendingTotal = p
-    a.currentBalance = bank == null ? null : mode === 'include-pending' ? withPending(a.type, Number(bank), p) : bank
+    a.currentBalance = bank == null ? null : mode === 'include-pending' && !alreadyIncluded.includes(a.id) ? withPending(a.type, Number(bank), p) : bank
   }
   return accounts
 }
 
-/** account id → Σ amount of its pending transactions (+ = outflow). */
-export async function fetchPendingTotals(): Promise<Map<string, number>> {
-  const { data, error } = await supabase.from('transactions').select('account_id, amount').eq('pending', true)
-  if (error) throw error
-  const out = new Map<string, number>()
-  for (const r of (data ?? []) as { account_id: string; amount: number }[]) {
-    out.set(r.account_id, Math.round(((out.get(r.account_id) ?? 0) + Number(r.amount)) * 100) / 100)
+type PendingRow = { account_id: string; amount: number; pending_retired?: boolean }
+
+export function summarizePending(rows: PendingRow[]) {
+  const out = new Map<string, { count: number; total: number }>()
+  for (const { account_id, amount, pending_retired } of rows) {
+    if (pending_retired) continue
+    const previous = out.get(account_id) ?? { count: 0, total: 0 }
+    out.set(account_id, {
+      count: previous.count + 1,
+      total: (Math.round(previous.total * 100) + Math.round(Number(amount) * 100)) / 100,
+    })
   }
   return out
+}
+
+async function fetchPendingTotals() {
+  // Hidden and excluded are user preferences. Only retired holds have ceased
+  // to affect the account balance. Page deterministically across large feeds.
+  const load = (columns: string) =>
+    fetchAllPages((from, to) =>
+      supabase.from('transactions').select(columns).eq('pending', true).order('id').range(from, to),
+    )
+  let rows: unknown[]
+  try {
+    rows = await load('account_id, amount, pending_retired')
+  } catch (error) {
+    // Rolling upgrades may briefly serve the previous database schema.
+    const code = (error as { code?: string })?.code
+    if (code !== '42703' && code !== 'PGRST204') throw error
+    rows = await load('account_id, amount')
+  }
+  return summarizePending(rows as PendingRow[])
 }
 
 /** Live net worth (+ its "as of" date) from the current_net_worth view — same math

@@ -1,7 +1,8 @@
 import { describe, it, expect, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { TransactionList, groupByDay } from './TransactionList'
+import { groupByDay } from './registerGroups'
+import { TransactionList } from './TransactionList'
 import { makeTxn, makeCategory } from '@/test/factories'
 
 describe('groupByDay', () => {

@@ -1,3 +1,4 @@
+import { useDocuments } from '@/lib/documents'
 // Accounts overview — Simplifi-style account hierarchy on the dashboard:
 // All Accounts net total, then Banking (Cash & Checking / Credit / Savings),
 // Investments, Loans, Assets, Liabilities, each group with a signed subtotal and
@@ -82,6 +83,8 @@ interface Row {
   id: string
   name: string
   type: string
+  pendingCount?: number
+  pendingTotal?: number
   balance: number | null
   href: string
 }
@@ -113,9 +116,10 @@ const PRIVACY_KEY = 'pocketlens.privacyMode'
 
 export default function AccountsOverview({
   className,
+  closed = [],
   compact = false,
   variant = 'card',
-}: { className?: string; compact?: boolean; variant?: 'card' | 'panel' } = {}) {
+}: { closed?: string[]; className?: string; compact?: boolean; variant?: 'card' | 'panel' } = {}) {
   const { data: plaid = [] } = useAccountsWithBalance()
   const { data: manual = [] } = useSeparateAccounts()
   const [open, setOpen] = useState<Set<string>>(
@@ -138,6 +142,7 @@ export default function AccountsOverview({
       }
       return next
     })
+  const docs = useDocuments()
   const balanceMode = useBalanceMode()
   const { data: plaidItems = [] } = usePlaidItems()
   const lastSynced = useMemo(
@@ -159,10 +164,12 @@ export default function AccountsOverview({
       else map.set(key, [row])
     }
     for (const a of plaid) {
-      if (!showClosed && a.is_active === false) continue
+      if (!showClosed && (a.is_active === false || closed.includes(a.id))) continue
       push(plaidSection(a.type, a.subtype ?? null), {
         id: `plaid-${a.id}`,
         name: a.name,
+        pendingCount: a.pendingCount,
+        pendingTotal: privacyMode ? undefined : a.pendingTotal,
         type: a.type,
         balance: displayedBalance(a.type, a.currentBalance ?? null),
         href: `/accounts/${a.id}`,
@@ -179,7 +186,7 @@ export default function AccountsOverview({
       })
     }
     return map
-  }, [plaid, manual, showClosed])
+  }, [plaid, manual, showClosed, privacyMode, closed])
 
   const groups = useMemo(() => {
     const sections = SECTION_ORDER.map((key) => {
@@ -198,6 +205,9 @@ export default function AccountsOverview({
     }).filter((g) => g.sections.length > 0)
   }, [bySection])
 
+  const visibleRows = Array.from(bySection.values()).flat()
+  const missing = visibleRows.filter((row) => row.balance == null).length
+  const pendingCount = visibleRows.reduce((sum, row) => sum + (row.pendingCount ?? 0), 0)
   const allTotal = useMemo(
     () => groups.reduce((s, g) => s + g.total, 0),
     [groups],
@@ -221,7 +231,7 @@ export default function AccountsOverview({
         <div>
           <h2 className="text-xl font-medium leading-7 text-foreground">Accounts</h2>
           {lastSynced && (
-            <p className="text-xs text-muted-foreground">Updated {formatRelativeTime(lastSynced)}</p>
+            <p className="text-xs text-muted-foreground">Latest bank sync {formatRelativeTime(lastSynced)}</p>
           )}
         </div>
         <div className="flex items-center gap-1">
@@ -256,7 +266,7 @@ export default function AccountsOverview({
               </DropdownMenuCheckboxItem>
               <DropdownMenuSeparator />
               <DropdownMenuLabel>Bank balances</DropdownMenuLabel>
-              <DropdownMenuRadioGroup value={balanceMode} onValueChange={(v) => setBalanceMode(v as BalanceMode)}>
+              <DropdownMenuRadioGroup value={balanceMode} onValueChange={(v) => setBalanceMode(docs, v as BalanceMode)}>
                 <DropdownMenuRadioItem value="include-pending">Include pending transactions</DropdownMenuRadioItem>
                 <DropdownMenuRadioItem value="bank">Bank reported</DropdownMenuRadioItem>
               </DropdownMenuRadioGroup>
@@ -284,6 +294,13 @@ export default function AccountsOverview({
               {money(allTotal)}
             </p>
           </div>
+          {!privacyMode && plaid.length > 0 && (
+            <p className="py-2 text-xs text-muted-foreground">
+              {pendingCount === 0 ? 'No pending transactions imported' :
+                `${pendingCount} pending · ${balanceMode === 'bank' ? 'excluded' : 'included where balances are available'}`}
+              {missing > 0 && ` · ${missing} without balances excluded from totals`}
+            </p>
+          )}
           {groups.map((group) => {
             const groupOpen = open.has(group.key)
             // Single-section groups (Investments/Assets/Liabilities) render
@@ -373,7 +390,11 @@ function AccountRow({
         to={row.href}
         className="flex items-center justify-between gap-3 rounded-lg px-1 py-1.5 transition-colors hover:bg-accent"
       >
-        <span className="truncate pl-6 text-sm text-muted-foreground">{row.name}</span>
+        <span className="truncate pl-6 text-sm text-muted-foreground">{row.name}
+          {!!row.pendingCount && row.pendingTotal != null && (
+            <span className="block text-xs">{row.pendingCount} pending · {money(-(row.pendingTotal ?? 0))} net</span>
+          )}
+        </span>
         <span className={cn('shrink-0 text-sm tabular-nums text-foreground')}>
           {money(row.balance)}
         </span>

@@ -424,6 +424,46 @@ def test_categorizer_exempts_transfer_legs_from_income():
     assert txns[1]["category_id"] == "cat-income"
 
 
+def test_mislabeled_payoff_and_real_bills_and_refunds():
+    db = db_with(
+        txn('in', 'a-card', -75, pfc='INCOME', description='AUTOMATIC PAYMENT - THANK'),
+        txn('out', 'a-check', 75, description='AMEX EPAYMENT'),
+        txn('bill', 'a-card', 42, description='Utility bill payment'),
+        txn('refund', 'a-card', -20, pfc='TRANSFER_IN', is_reimbursement=True),
+        txn('other', 'a-check', 20),
+        txn('lone', 'a-card', -35, description='PAYMENT THANK YOU-MOBILE'),
+    )
+    assert detect_transfers(db, USER) == {'linked': 1, 'one_sided': 1}
+    for key in ('bill', 'refund', 'other'):
+        assert not db.one('transactions', id=key).get('transfer_group_id')
+    assert db.one('transactions', id='lone')['transfer_kind'] == 'one_sided'
+
+
+def test_equal_debits_do_not_claim_one_card_credit_and_currencies_must_agree():
+    db = db_with(
+        txn('a', 'a-check', 63, description='AMEX EPAYMENT'),
+        txn('b', 'a-save', 63, description='AMEX EPAYMENT'),
+        txn('credit', 'a-card', -63, description='AUTOPAY PAYMENT - THANK YOU'),
+        txn('us', 'a-check', 41, pfc='TRANSFER_OUT', iso_currency_code='USD'),
+        txn('ca', 'a-save', -41, pfc='TRANSFER_IN', iso_currency_code='CAD'),
+    )
+    assert detect_transfers(db, USER)['linked'] == 0
+
+
+def test_reference_rejects_wrong_card_and_upgrades_when_correct_leg_arrives():
+    ref = dict(source='Simplifi', group_id='group', amount=46, day=d(2), account='Blue Card')
+    db = db_with(
+        txn('out', 'a-check', 46, description='AMEX EPAYMENT', transfer_reference=ref,
+            transfer_group_id='group', transfer_kind='one_sided', exclude_from_totals=True),
+        txn('wrong', 'a-card2', -46, description='AUTOMATIC PAYMENT - THANK'),
+        txn('right', 'a-card', -46, days_ago=3, description='AUTOMATIC PAYMENT - THANK'),
+    )
+    db.tables['accounts'] = [dict(a, transfer_alias='Blue Card' if a['id']=='a-card' else None)
+                             for a in ACCOUNTS]
+    assert detect_transfers(db, USER)['linked'] == 1
+    assert db.one('transactions', id='right')['transfer_group_id'] == 'group'
+    assert db.one('transactions', id='wrong')['transfer_group_id'] != 'group'
+
 def test_card_charge_mislabeled_as_payment_is_not_one_sided():
     """A positive LOAN_PAYMENTS_CREDIT_CARD_PAYMENT row on a card is a charge
     (an Amex Travel booking, 2026-08), not a payment — it must keep counting.

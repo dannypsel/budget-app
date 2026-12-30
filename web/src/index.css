@@ -18,10 +18,10 @@
      * Use spaces only — no commas (e.g. `204 100% 42%`). Commas break
      * `hsl(var(--brand) / …)` alpha composition.
      */
-    --brand: 204 100% 42%;
+    --brand: 252 78% 53%;
 
     /* Page shell — #F7F7F7 "bright snow" body + #111111 onyx text */
-    --background: 0 0% 97%;
+    --background: 210 17% 96%;
     --foreground: 0 0% 7%;
 
     /* Cards: white surface + soft shadow, no border */
@@ -41,8 +41,8 @@
     --secondary: 0 0% 40%;
     --secondary-foreground: 0 0% 100%;
     /* Active bottom-nav pill — light alabaster gray */
-    --secondary-container: 0 0% 87%;
-    --on-secondary-container: 0 0% 20%;
+    --secondary-container: 250 100% 95%;
+    --on-secondary-container: 252 74% 44%;
 
     /* Muted fill — #DDDDDD Alabaster Gray + secondary text mid-gray */
     --muted: 0 0% 87%;

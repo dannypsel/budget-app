@@ -10,7 +10,7 @@ import {
 import type { Category, Transaction } from '@/types/domain'
 import { makeRule } from '@/test/factories'
 
-const names = ['Groceries', 'Dining & Drinks', 'Rent', 'Utilities', 'Auto & Transport', 'Other', 'Income']
+const names = ['Shopping', 'Groceries', 'Dining & Drinks', 'Rent', 'Utilities', 'Auto & Transport', 'Other', 'Income']
 const categories: Category[] = names.map((name, i) => ({
   id: `cat-${name}`,
   name,
@@ -33,21 +33,21 @@ function txn(p: Partial<Transaction>): Transaction {
 }
 
 describe('autoMatch precedence', () => {
-  it('1. Plaid detailed PFC map wins over memory and rules (bank category first)', () => {
+  it('merchant memory beats Plaid detail', () => {
     const t = txn({
       merchant_name: 'Starbucks',
-      amount: -100, // would otherwise be Income by sign
+      amount: -100,
       plaid_category_detail: 'FOOD_AND_DRINK_GROCERIES',
     })
     const memory = { starbucks: cat('Dining & Drinks') }
-    expect(autoMatch(t, memory, [], categories)).toBe(cat('Groceries'))
+    expect(autoMatch(t, memory, [], categories)).toBe(cat('Dining & Drinks'))
   })
 
-  it('2. learned merchant memory wins over rules and income-by-sign', () => {
+  it('rule beats learned merchant memory', () => {
     const t = txn({ merchant_name: 'Starbucks', amount: -100 })
     const memory = { starbucks: cat('Dining & Drinks') }
     const rules = [makeRule({ id: '1', keyword: 'starbucks', category_id: cat('Shopping') })]
-    expect(autoMatch(t, memory, rules, categories)).toBe(cat('Dining & Drinks'))
+    expect(autoMatch(t, memory, rules, categories)).toBe(cat('Shopping'))
   })
 
   it('3. keyword rule matches, longest keyword first', () => {
@@ -59,9 +59,9 @@ describe('autoMatch precedence', () => {
     expect(autoMatch(t, {}, rules, categories)).toBe(cat('Auto & Transport'))
   })
 
-  it('4. income by sign when amount < 0', () => {
+  it('unknown credits stay uncategorized', () => {
     const t = txn({ merchant_name: 'Acme Payroll', amount: -2650 })
-    expect(autoMatch(t, {}, [], categories)).toBe(cat('Income'))
+    expect(autoMatch(t, {}, [], categories)).toBeNull()
   })
 
   it('5. Plaid primary PFC map (when no detail match)', () => {
@@ -97,16 +97,16 @@ describe('autoMatch Income guard', () => {
     expect(autoMatch(t, {}, rules, categories)).toBeNull()
   })
 
-  it('still returns Income for money-in', () => {
-    const t = txn({ merchant_name: 'Acme Payroll', amount: -2650 })
+  it('still returns Income for a Plaid income deposit', () => {
+    const t = txn({ merchant_name: 'Acme Payroll', amount: -2650, plaid_category: 'INCOME' })
     expect(autoMatch(t, {}, [], categories)).toBe(cat('Income'))
   })
 })
 
 describe('suggest', () => {
-  it('falls back to Other when no confident guess', () => {
+  it('requires a choice when no confident guess', () => {
     const t = txn({ merchant_name: 'Mystery', amount: 20 })
-    expect(suggest(t, {}, [], categories)?.name).toBe('Other')
+    expect(suggest(t, {}, [], categories)).toBeNull()
   })
 
   it('returns the matched category otherwise', () => {
@@ -175,10 +175,10 @@ describe('matchRule + resolveCategorization', () => {
     })
   })
 
-  it('below the threshold: rule skipped, money-in falls back to Income, no reimbursement', () => {
+  it('below the threshold: rule skipped, money-in stays unresolved, no reimbursement', () => {
     const t = txn({ merchant_name: 'Ved Rao', amount: -22 })
     expect(resolveCategorization(t, {}, [vedRule], categories)).toEqual({
-      categoryId: cat('Income'),
+      categoryId: null,
       setReimbursement: false,
     })
   })
@@ -196,7 +196,7 @@ describe('matchRule + resolveCategorization', () => {
     const r = makeRule({ keyword: 'refund', category_id: null, set_reimbursement: true })
     const t = txn({ merchant_name: 'Store Refund', amount: -50 })
     expect(resolveCategorization(t, {}, [r], categories)).toEqual({
-      categoryId: cat('Income'), // no rule category → money-in ladder still applies
+      categoryId: null,
       setReimbursement: true,
     })
   })

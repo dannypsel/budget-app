@@ -1,8 +1,9 @@
+import { useDocuments } from '@/lib/documents'
 // Reports — Simplifi-style report picker. Report types mirror Simplifi's
 // gallery: Spending, Spending Summary, Income, Income Summary, Income &
 // Expense, Net Worth, Taxes, Savings, Monthly Summary — plus PocketLens's own
 // Forecast (live spending-plan baseline projection). Reports can be saved (name + type +
-// range + grouping + filters, kept in localStorage) and reopened from the
+// range + grouping + filters, kept in Supabase) and reopened from the
 // home. Trailing 12 months is the default range. Sign convention: amount > 0
 // = outflow, amount < 0 = inflow; spend vs income follows category type
 // (lib/classify). Transfer and ignored exclusions are applied client-side so
@@ -314,7 +315,8 @@ function useReportFilters(initial: InitialFilters = {}): FilterState {
 }
 
 /** Apply a FilterState's excludes + account/category selections to a raw set. */
-function applyFilters(f: FilterState, allTxns: Transaction[]): Transaction[] {
+type RowFilters = Pick<FilterState, 'excludeTransfers' | 'excludeIgnored' | 'selectedAccountIds' | 'selectedCategoryIds'>
+function applyFilters(f: RowFilters, allTxns: Transaction[]): Transaction[] {
   let txns = applyExcludes(expandSplits(allTxns), {
     excludeTransfers: f.excludeTransfers,
     excludeIgnored: f.excludeIgnored,
@@ -337,11 +339,12 @@ function useFilteredTransactions(f: FilterState) {
     () => rangeFor(f.preset, now, f.customStart, f.customEnd),
     [f.preset, f.customStart, f.customEnd, now],
   )
-  const { data: allTxns = [], isLoading } = useTransactionsRange(range.start, range.end, { byPostedDate: true })
+  const { data: allTxns = [], isLoading } = useReportRange(range.start, range.end, { byPostedDate: true })
 
+  const { excludeTransfers, excludeIgnored, selectedAccountIds, selectedCategoryIds } = f
   const filtered = useMemo(
-    () => applyFilters(f, allTxns),
-    [allTxns, f.excludeTransfers, f.excludeIgnored, f.selectedAccountIds, f.selectedCategoryIds], // eslint-disable-line react-hooks/exhaustive-deps
+    () => applyFilters({ excludeTransfers, excludeIgnored, selectedAccountIds, selectedCategoryIds }, allTxns),
+    [allTxns, excludeTransfers, excludeIgnored, selectedAccountIds, selectedCategoryIds],
   )
 
   return { range, filtered, isLoading }
@@ -517,13 +520,14 @@ function FlowReport({ f, flow, exportRef }: { f: FilterState; flow: ReportFlow; 
   // Compare). Same filters applied to the prior fetch.
   const [compare, setCompare] = useState(false)
   const prior = useMemo(() => priorRange(range), [range])
-  const { data: priorTxns = [] } = useTransactionsRange(prior.start, prior.end, {
+  const { data: priorTxns = [] } = useReportRange(prior.start, prior.end, {
     enabled: compare,
     byPostedDate: true,
   })
+  const { excludeTransfers, excludeIgnored, selectedAccountIds, selectedCategoryIds } = f
   const priorFiltered = useMemo(
-    () => (compare ? applyFilters(f, priorTxns) : []),
-    [compare, priorTxns, f.excludeTransfers, f.excludeIgnored, f.selectedAccountIds, f.selectedCategoryIds], // eslint-disable-line react-hooks/exhaustive-deps
+    () => (compare ? applyFilters({ excludeTransfers, excludeIgnored, selectedAccountIds, selectedCategoryIds }, priorTxns) : []),
+    [compare, priorTxns, excludeTransfers, excludeIgnored, selectedAccountIds, selectedCategoryIds],
   )
   const priorByGroup = useMemo(() => {
     const map = new Map<string, number>()
@@ -1110,7 +1114,7 @@ function MonthlySummaryReport() {
   })
   const start = toISODate(month)
   const end = toISODate(new Date(month.getFullYear(), month.getMonth() + 1, 0))
-  const { data: allTxns = [], isLoading } = useTransactionsRange(start, end, { byPostedDate: true })
+  const { data: allTxns = [], isLoading } = useReportRange(start, end, { byPostedDate: true })
   const { data: accounts = [] } = useAccountsWithBalance()
   const accountsById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts])
   const categoriesById = useCategoryMap()
@@ -1317,7 +1321,7 @@ function ChurningReportView({ f, exportRef }: { f: FilterState; exportRef: Expor
   )
 }
 
-// ─── saved reports (localStorage) ─────────────────────────────────────────────
+// ─── saved reports (Supabase) ─────────────────────────────────────────────
 
 interface SavedReport {
   id: string
@@ -1329,24 +1333,15 @@ interface SavedReport {
   excludeIgnored: boolean
 }
 
-const SAVED_REPORTS_KEY = 'pocketlens.savedReports'
+const SAVED_REPORTS_KEY = 'reports'
 
-function loadSavedReports(): SavedReport[] {
+function loadSavedReports(raw: string | null): SavedReport[] {
   try {
-    const raw = localStorage.getItem(SAVED_REPORTS_KEY)
     if (!raw) return []
     const parsed = JSON.parse(raw) as SavedReport[]
     return Array.isArray(parsed) ? parsed.filter((r) => r && r.id && r.name && r.report) : []
   } catch {
     return []
-  }
-}
-
-function storeSavedReports(reports: SavedReport[]) {
-  try {
-    localStorage.setItem(SAVED_REPORTS_KEY, JSON.stringify(reports))
-  } catch {
-    // Storage full/blocked — saved reports are a convenience, never fatal.
   }
 }
 
@@ -1622,7 +1617,9 @@ export default function ReportsPage() {
     return id && id in REPORT_TITLES ? [{ key: 't-initial', report: id }] : []
   })
   const [active, setActive] = useState<string>(() => tabs[0]?.key ?? 'home')
-  const [saved, setSaved] = useState<SavedReport[]>(() => loadSavedReports())
+  const docs=useDocuments()
+  const storeSavedReports=(reports:SavedReport[])=>docs.setItem(SAVED_REPORTS_KEY,JSON.stringify(reports))
+  const [saved, setSaved] = useState<SavedReport[]>(() => loadSavedReports(docs.getItem(SAVED_REPORTS_KEY)))
   const [searchOpen, setSearchOpen] = useState(false)
   const [query, setQuery] = useState('')
 
@@ -1646,11 +1643,9 @@ export default function ReportsPage() {
   }
 
   function deleteSaved(id: string) {
-    setSaved((prev) => {
-      const next = prev.filter((r) => r.id !== id)
-      storeSavedReports(next)
-      return next
-    })
+    const next = saved.filter((r) => r.id !== id)
+    storeSavedReports(next)
+    setSaved(next)
   }
 
   function saveTab(tab: ReportTabState, f: FilterState): SavedReport | null {
@@ -1665,11 +1660,9 @@ export default function ReportsPage() {
       excludeTransfers: f.excludeTransfers,
       excludeIgnored: f.excludeIgnored,
     }
-    setSaved((prev) => {
-      const next = prev.some((r) => r.id === entry.id) ? prev.map((r) => (r.id === entry.id ? entry : r)) : [...prev, entry]
-      storeSavedReports(next)
-      return next
-    })
+    const next = saved.some((r) => r.id === entry.id) ? saved.map((r) => (r.id === entry.id ? entry : r)) : [...saved, entry]
+    storeSavedReports(next)
+    setSaved(next)
     return entry
   }
 
@@ -1733,4 +1726,23 @@ export default function ReportsPage() {
     </div>
     </TransactionDialogProvider>
   )
+}
+
+
+import type { Ledger } from '@/lib/planLedger'
+import { useReviewPrefs } from '@/lib/reviewPrefs'
+function useReportRange(...args: Parameters<typeof useTransactionsRange>){
+  const result = useTransactionsRange(...args)
+  const [prefs] = useReviewPrefs()
+  const docs=useDocuments()
+  const omitted = new Set<string>(prefs.transactionReports ?? [])
+  try {
+    const local = JSON.parse(docs.getItem('plan') ?? 'null') as Ledger | null
+    for(const e of Object.values(local?.exceptions ?? {})){
+      if(e.excludeReports && e.link) omitted.add(e.link)
+      if(e.excludeReports && e.second) omitted.add(e.second)
+    }
+  } catch { /* invalid reminder data */ }
+  return {...result, data: result.data?.filter(t=>!prefs.reports.includes(t.account_id) && !omitted.has(t.id))}
+
 }

@@ -1,12 +1,14 @@
+import { useReviewPrefs } from '@/lib/reviewPrefs'
 // All Accounts — a Simplifi-style account list: a total balance header (assets
 // minus liabilities, credit shown negative), collapsible account-type groups
 // with subtotals, and per-row drill-down to the account detail pages. Plaid
 // accounts and manual "separate" accounts are listed in the same groups.
 
 import { useMemo, useState } from 'react'
-import { ChevronDown, ChevronRight, Plus, RefreshCw, Trash2, Wallet } from 'lucide-react'
+import { ChevronDown, ChevronRight, Plus, Trash2, Wallet } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
+import { useBalanceMode } from '@/lib/balancePref'
 import { Button } from '@/components/ui/button'
 import { NewAccountDialog } from '@/components/finance/NewAccountDialog'
 import { InstitutionLogo } from '@/components/finance/InstitutionLogo'
@@ -24,8 +26,6 @@ import {
   useHideAccount,
   usePlaidItems,
   useSeparateAccounts,
-  useSyncInProgress,
-  useTriggerSync,
 } from '@/data/hooks'
 import { formatCurrency } from '@/lib/money'
 import { isLiabilityType, type Account } from '@/types/domain'
@@ -132,7 +132,7 @@ function AccountRowView({
           </p>
         </div>
         <span className="shrink-0 text-base font-semibold tabular-nums tracking-tight text-foreground">
-          {balanceDisplay(row.type, row.balance)}
+          {row.account && row.account.currentBalance == null ? '—' : balanceDisplay(row.type, row.balance)}
         </span>
         <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
       </Link>
@@ -272,7 +272,9 @@ function DeleteAccountDialog({
 
 export default function AccountsPage() {
   const accountsQuery = useAccountsWithBalance()
-  const { data: accounts = [], isLoading } = accountsQuery
+  const [prefs] = useReviewPrefs()
+  const { data: linked = [], isLoading } = accountsQuery
+  const accounts = linked.filter(a=>!prefs.closed.includes(a.id))
   const { data: separate = [] } = useSeparateAccounts()
   const { data: plaidItems = [] } = usePlaidItems()
 
@@ -288,9 +290,7 @@ export default function AccountsPage() {
     institutionName: string
   } | null>(null)
 
-  const sync = useTriggerSync()
-  const syncing = useSyncInProgress()
-  const busy = sync.isPending || syncing
+  const mode = useBalanceMode()
   const hideAccount = useHideAccount()
 
   // Build the four Simplifi groups + the assets-minus-liabilities total in one
@@ -384,19 +384,10 @@ export default function AccountsPage() {
             {formatCurrency(total)}
           </p>
           <p className="mt-0.5 text-xs font-medium tracking-wide text-muted-foreground">
-            Assets minus liabilities · Balances include pending transactions where available
+            Assets minus liabilities · {mode === 'bank' ? 'Bank balances only' : 'Includes imported pending transactions where available'}
           </p>
         </div>
         <div className="flex shrink-0 gap-2">
-          <Button
-            variant="outline"
-            className="h-10 gap-2 rounded-full border-border bg-card px-4 text-muted-foreground shadow-none hover:bg-surface-container-high hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={() => sync.mutate()}
-            disabled={busy}
-          >
-            <RefreshCw className={cn('h-4 w-4', busy && 'animate-spin')} aria-hidden />
-            {busy ? 'Syncing…' : 'Sync'}
-          </Button>
           <Button
             variant="pill"
             size="pill"
@@ -409,8 +400,8 @@ export default function AccountsPage() {
         </div>
       </div>
 
-      {/* See All Transactions link row */}
-      <div>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" asChild><Link to="/accounts/archive">Manage accounts</Link></Button>
         <Button variant="outline" asChild>
           <Link to="/transactions">See All Transactions</Link>
         </Button>
