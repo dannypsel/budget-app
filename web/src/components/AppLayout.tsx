@@ -1,5 +1,6 @@
+import { PrivacyContext, usePrivacyMode } from '@/lib/privacy'
 import {PageBanner} from '@/appearance/Appearance'
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import TopAppBar from '@/components/TopAppBar'
 import { SidebarContent } from '@/components/Sidebar'
@@ -23,7 +24,7 @@ const pageMeta: Record<string, { title: string }> = {
 }
 
 export default function AppLayout() {
-  const [shield, setShield] = useState(false)
+  const privacy = usePrivacyMode()
   const location = useLocation()
   const navigate = useNavigate()
 
@@ -45,23 +46,8 @@ export default function AppLayout() {
   }, [meta.title])
 
   return (
-    <div className="min-h-svh bg-background">
-      {shield && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-[9999] flex items-center justify-center bg-background"
-        >
-          <button
-            autoFocus
-            className="rounded-lg bg-primary p-4 text-primary-foreground"
-            onClick={() => setShield(false)}
-          >
-            Privacy screen · Show PocketLens
-          </button>
-        </div>
-      )}
-      <div hidden={shield}>
+    <PrivacyContext.Provider value={privacy}>
+      <div className="min-h-svh bg-background">
         {/* Persistent sidebar rail on desktop; the TopAppBar hamburger opens the
           slide-over version on mobile. */}
         <aside className="fixed inset-y-0 left-0 group/rail z-40 hidden w-16 overflow-hidden transition-[width] duration-150 hover:w-56 hover:shadow-xl focus-within:w-56 focus-within:shadow-xl motion-reduce:transition-none border-r border-border/60 bg-card md:block">
@@ -69,7 +55,7 @@ export default function AppLayout() {
         </aside>
 
         <div className="md:pl-16">
-          <TopAppBar title={meta.title} onHide={() => setShield(true)} />
+          <TopAppBar title={meta.title} />
           <InstallBanner />
           <main className="page-container flex-1 pb-10 pt-2">
             <PageTransition key={location.pathname}>
@@ -79,6 +65,6 @@ export default function AppLayout() {
           </main>
         </div>
       </div>
-    </div>
+    </PrivacyContext.Provider>
   )
 }

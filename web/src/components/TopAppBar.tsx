@@ -1,5 +1,6 @@
-import { useState } from 'react'
-import { EyeOff, LogOut, Menu, RefreshCw, Settings as SettingsIcon, User } from 'lucide-react'
+import { useContext, useState } from 'react'
+import { PrivacyContext } from '@/lib/privacy'
+import { Eye, EyeOff, LogOut, Menu, RefreshCw, Settings as SettingsIcon, User } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import {
   DropdownMenu,
@@ -20,7 +21,9 @@ import NotificationBell from './NotificationBell'
 // Mobile gets a hamburger (top-left) opening the sidebar as a slide-over;
 // desktop keeps the persistent rail. Brand lives in the sidebar now.
 
-export default function TopAppBar({ onHide, title }: { onHide?: () => void; title: string }) {
+export default function TopAppBar({ title }: { title: string }) {
+  const { masked, toggle } = useContext(PrivacyContext)
+  const privacyLabel = masked ? 'Show numbers' : 'Mask numbers'
   const { user, signOut } = useAuth()
   const sync = useTriggerSync()
   const syncing = useSyncInProgress()
@@ -93,16 +96,15 @@ export default function TopAppBar({ onHide, title }: { onHide?: () => void; titl
               <RefreshCw className={busy ? 'h-4 w-4 animate-spin' : 'h-4 w-4'} aria-hidden />
               {busy ? 'Syncing…' : 'Sync'}
             </Button>
-            {onHide && (
-              <button
-                aria-label="Hide screen"
-                title="Hide screen"
-                onClick={onHide}
-                className="grid size-10 place-items-center rounded-full hover:bg-accent"
-              >
-                <EyeOff className="size-5" />
-              </button>
-            )}
+            <button
+              aria-label={privacyLabel}
+              title={privacyLabel}
+              aria-pressed={masked}
+              onClick={toggle}
+              className="grid size-10 place-items-center rounded-full hover:bg-accent aria-pressed:bg-primary/10 aria-pressed:text-primary"
+            >
+              {masked ? <EyeOff className="size-5" /> : <Eye className="size-5" />}
+            </button>
             <NotificationBell />
           </div>
         </div>

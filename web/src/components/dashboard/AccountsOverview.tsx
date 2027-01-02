@@ -1,15 +1,16 @@
+import { PrivacyContext } from '@/lib/privacy'
 import { useDocuments } from '@/lib/documents'
 // Accounts overview — Simplifi-style account hierarchy on the dashboard:
 // All Accounts net total, then Banking (Cash & Checking / Credit / Savings),
 // Investments, Loans, Assets, Liabilities, each group with a signed subtotal and
 // expandable account rows that link to their registers. Header controls
-// mirror Simplifi's: Privacy Mode (mask balances) and a balance-options menu
+// mirror Simplifi's: Privacy Mode (mask numbers) and a balance-options menu
 // with "Show closed accounts"; the header shows when accounts last synced.
 // Liabilities render sign-flipped to net-worth convention in neutral text
 // (never red), mirroring AccountsPage. Also mounted as the Transactions page's
 // collapsible Accounts panel (Simplifi shows it on Dashboard + Transactions).
 
-import { useMemo, useState } from 'react'
+import { useContext, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ChevronDown, ChevronRight, Eye, EyeOff, MoreHorizontal } from 'lucide-react'
 import {
@@ -112,8 +113,6 @@ function manualSection(type: string): SectionKey {
   return 'assets'
 }
 
-const PRIVACY_KEY = 'pocketlens.privacyMode'
-
 export default function AccountsOverview({
   className,
   closed = [],
@@ -125,23 +124,7 @@ export default function AccountsOverview({
   const [open, setOpen] = useState<Set<string>>(
     () => new Set(['banking', 'banking-cash', 'banking-credit', 'banking-savings']),
   )
-  const [privacyMode, setPrivacyModeState] = useState(() => {
-    try {
-      return localStorage.getItem(PRIVACY_KEY) === '1'
-    } catch {
-      return false
-    }
-  })
-  const setPrivacyMode = (update: (v: boolean) => boolean) =>
-    setPrivacyModeState((prev) => {
-      const next = update(prev)
-      try {
-        localStorage.setItem(PRIVACY_KEY, next ? '1' : '0')
-      } catch {
-        // Storage blocked — privacy mode still applies for this session.
-      }
-      return next
-    })
+  const { masked: privacyMode, toggle: togglePrivacy } = useContext(PrivacyContext)
   const docs = useDocuments()
   const balanceMode = useBalanceMode()
   const { data: plaidItems = [] } = usePlaidItems()
@@ -169,7 +152,7 @@ export default function AccountsOverview({
         id: `plaid-${a.id}`,
         name: a.name,
         pendingCount: a.pendingCount,
-        pendingTotal: privacyMode ? undefined : a.pendingTotal,
+        pendingTotal: a.pendingTotal,
         type: a.type,
         balance: displayedBalance(a.type, a.currentBalance ?? null),
         href: `/accounts/${a.id}`,
@@ -186,7 +169,7 @@ export default function AccountsOverview({
       })
     }
     return map
-  }, [plaid, manual, showClosed, privacyMode, closed])
+  }, [plaid, manual, showClosed, closed])
 
   const groups = useMemo(() => {
     const sections = SECTION_ORDER.map((key) => {
@@ -223,7 +206,7 @@ export default function AccountsOverview({
   }
 
   const money = (n: number | null) =>
-    privacyMode ? '••••' : n == null ? '—' : formatCurrency(n)
+    n == null ? '—' : formatCurrency(n)
 
   return (
     <section className={cn(variant === 'card' ? 'card-surface p-4 md:p-6' : 'px-4 py-2', className)}>
@@ -237,9 +220,9 @@ export default function AccountsOverview({
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() => setPrivacyMode((v) => !v)}
+            onClick={togglePrivacy}
             aria-pressed={privacyMode}
-            title={privacyMode ? 'Privacy Mode on — balances hidden' : 'Privacy Mode'}
+            title={privacyMode ? 'Show numbers' : 'Mask numbers'}
             className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-surface-container-high"
           >
             {privacyMode ? (
@@ -294,7 +277,7 @@ export default function AccountsOverview({
               {money(allTotal)}
             </p>
           </div>
-          {!privacyMode && plaid.length > 0 && (
+          {plaid.length > 0 && (
             <p className="py-2 text-xs text-muted-foreground">
               {pendingCount === 0 ? 'No pending transactions imported' :
                 `${pendingCount} pending · ${balanceMode === 'bank' ? 'excluded' : 'included where balances are available'}`}

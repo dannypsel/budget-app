@@ -271,3 +271,24 @@
     );
   }
 }
+
+/* This two-glyph font maps every ASCII digit to the same dot. Keep values
+   intact for React, form controls and chart calculations, including portals. */
+@font-face {
+  font-family: 'PocketLens Digits';
+  src: url('./privacy-digits.woff2') format('woff2');
+  unicode-range: U+0030-0039;
+  font-display: block;
+}
+
+html[data-mask-numbers] body,
+html[data-mask-numbers] body *,
+html[data-mask-numbers] ::placeholder,
+html[data-mask-numbers] ::before,
+html[data-mask-numbers] ::after {
+  font-family: 'PocketLens Digits', Inter, system-ui, sans-serif !important;
+}
+
+html[data-mask-numbers] input::-webkit-datetime-edit {
+  font-family: inherit !important;
+}
