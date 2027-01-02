@@ -273,6 +273,16 @@ export async function updateRewardPoint(
   if (error) throw error
 }
 
+// Only delete the balances reviewed in the dialog, never a newly added
+// balance or a hidden holder's row that happens to share a program name.
+export async function deleteRewardPoints(program: string, ids: UUID[]) {
+  if (!ids.length) return
+  const userId = await requireUserId()
+  const { error } = await supabase.from('reward_points').delete()
+    .eq('user_id', userId).eq('program', program).in('id', ids)
+  if (error) throw error
+}
+
 /** "Log spend": subtract an amount from the balance and stamp last_updated. */
 export async function logRewardPointsSpend(id: UUID, balance: number, spendAmount: number): Promise<void> {
   const userId = await requireUserId()

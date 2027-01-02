@@ -45,6 +45,8 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useQueries, useQuery } from '@tanstack/react-query'
 import { cardActivity, fetchAllChurnCredits, benefitPostings } from '@/data/churning'
 import { sbKeys } from '@/data/hooks'
+import { Trash2 } from 'lucide-react'
+import { DeletePointsDialog } from './DeletePointsDialog'
 import { fetchRewardPoints } from '@/data/discretionary'
 import { ReviewMenu, Action } from '@/components/ReviewMenu'
 import { ChurningMoneyCard } from '@/components/reports/ChurningReport'
@@ -95,6 +97,7 @@ type Preferences = {
   creditProduct?: string
   showOptional?: boolean
   dismissed?: string[]
+  hiddenPointSuggestions?: string[]
   includeCurrent?: boolean
   patterns?: Record<string, string>
 }
@@ -1207,7 +1210,14 @@ export default function ChurningPage() {
             </details>
           )}
         </section>
-        <Points owners={visible} household={!selected} />
+        <Points
+          owners={visible}
+          household={!selected}
+          hidden={prefs.hiddenPointSuggestions ?? []}
+          hideSuggestion={program => save({
+            hiddenPointSuggestions: [...new Set([...(prefs.hiddenPointSuggestions ?? []), program])],
+          })}
+        />
       </div>
       <details
         className="ch-panel ch-history"
@@ -1370,7 +1380,15 @@ export default function ChurningPage() {
     </div>
   )
 }
-function Points({ owners, household }: { owners: string[]; household: boolean }) {
+const suggestedPrograms = ['Amex MR', 'Chase UR', 'United', 'Hyatt']
+
+function Points({ owners, household, hidden, hideSuggestion }: {
+  owners: string[]
+  household: boolean
+  hidden: string[]
+  hideSuggestion: (program: string) => void
+}) {
+  const [removing, setRemoving] = useState<{ program: string; balances: RewardPoints[] } | null>(null)
   const {
     data = [],
     isError,
@@ -1386,10 +1404,7 @@ function Points({ owners, household }: { owners: string[]; household: boolean })
   const programs = [
     ...new Set([
       ...data.filter((p) => columns.includes(p.holder)).map((p) => p.program),
-      'Amex MR',
-      'Chase UR',
-      'United',
-      'Hyatt',
+      ...suggestedPrograms.filter(name => !hidden.includes(name)),
     ]),
   ]
   return (
@@ -1409,6 +1424,8 @@ function Points({ owners, household }: { owners: string[]; household: boolean })
         <button onClick={() => void refetch()}>Retry balances</button>
       ) : isLoading ? (
         'Loading…'
+      ) : !programs.length ? (
+        <p className="text-sm text-muted-foreground">Use + Program to add a points balance.</p>
       ) : (
         <div className="overflow-auto">
           <table>
@@ -1418,6 +1435,7 @@ function Points({ owners, household }: { owners: string[]; household: boolean })
                 {columns.map((person) => (
                   <th key={person}>{person}</th>
                 ))}
+                <th><span className="sr-only">Actions</span></th>
               </tr>
             </thead>
             <tbody>
@@ -1459,6 +1477,20 @@ function Points({ owners, household }: { owners: string[]; household: boolean })
                       </td>
                     )
                   })}
+                  <td>
+                    <button
+                      type="button"
+                      aria-label={'Remove ' + program}
+                      title={'Remove ' + program}
+                      className="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                      onClick={() => setRemoving({
+                        program,
+                        balances: data.filter(p => p.program === program && columns.includes(p.holder)),
+                      })}
+                    >
+                      <Trash2 size={15} aria-hidden />
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -1468,6 +1500,15 @@ function Points({ owners, household }: { owners: string[]; household: boolean })
       <small className="ch-row">
         Manual balances
       </small>
+      {removing && (
+        <DeletePointsDialog
+          {...removing}
+          onClose={() => setRemoving(null)}
+          onRemoved={() => {
+            if (suggestedPrograms.includes(removing.program)) hideSuggestion(removing.program)
+          }}
+        />
+      )}
       {dialog && <PointDialog {...dialog} onClose={() => setDialog(null)} />}
     </section>
   )
